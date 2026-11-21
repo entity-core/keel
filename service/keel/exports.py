@@ -9,10 +9,11 @@ from dataclasses import replace
 from pathlib import Path
 
 import yaml
+from datetime import datetime, timezone, timedelta
 
 from .model import SystemModel
 from .service import EXPORT_FORMAT_VERSION, KEEL_VERSION, Principal, Service
-from .util import KeelError, canonical_json, new_id, ref, sha256_hex, split_frontmatter, utc_now
+from .util import KeelError, canonical_json, new_id, ref, sha256_hex, split_frontmatter, utc_now, safe_yaml, parse_time
 
 REBUILD = """# Rebuilding from this export (bundle format v1)
 
@@ -23,6 +24,8 @@ REBUILD = """# Rebuilding from this export (bundle format v1)
 3. Copy `originals/` (content-addressed `sha256/` plus write-once `meta/`), `events/` and, if present, `audit/`
    and `intake/` import reports into the new root.
 4. Re-issue all credentials (old tokens never carry over), then run `keel check all`.
+   A scoped bundle includes interpretation identities, but no grants or decision rights. Provision new
+   governance/access explicitly before operating the reconstructed scope as a new service.
 
 `keel check export` automates steps 1–3 into a temporary directory and compares ids, counts, checksums
 and the server-side grounding answers.
@@ -33,89 +36,207 @@ def _in_scope(collection: str | None, scope: list[str] | None) -> bool:
     return scope is None or collection in scope
 
 
+def _allowed_refs(record, allowed):
+    refs = set(record.get("related_objects", []))
+    for key in ("target_ref", "proposal_ref"):
+        if record.get(key):
+            refs.add(record[key])
+    return refs <= allowed
+
+
 def build_export(service: Service, out: Path, scope: list[str] | None, include_audit: bool, purpose: str,
-                 producing: dict) -> dict:
-    """Write an export bundle into `out`; returns the manifest. `scope=None` means a full export."""
-    store = service.store
-    m = service.model()
+                 producing: dict, principal: Principal | None = None) -> dict:
+    """Authorized bundle. Mixed records use a signed, content-minimal projection ledger."""
+    store, m = service.store, service.model()
+    if (store.events.verify_authenticated() or store.audit.verify_authenticated() or
+        store.events.verify_anchors(store.signer, require_completed=not service.settings.development) or
+        store.audit.verify_anchors(store.signer, require_completed=not service.settings.development)):
+        raise KeelError(503, "keel_blocked", "export_source_integrity_failed")
     out.mkdir(parents=True)
     head = store.trusted_head()
-    knowledge_ids, original_ids, in_scope_refs = [], [], set()
+    selected = [i for i in service.all_items(m) if _in_scope(i["collection"], scope) and
+                (principal is None or service.visible(m, principal, i))]
+    allowed = {i["ref"] for i in selected}
+    knowledge_ids = sorted(i["id"] for i in selected if i["kind"] == "knowledge")
+    original_ids = sorted(i["id"] for i in selected if i["kind"] == "original")
+    proposals = []
+    for pid, (meta, body) in m.proposals().items():
+        item = service.resolve(m, ref("knowledge", pid))
+        if scope is None or (_in_scope(item["collection"], scope) and meta.get("kind") != "system_change" and
+                            (not meta.get("target_ref") or meta["target_ref"] in allowed or meta.get("kind") == "knowledge_new") and
+                            (principal is None or service.visible(m, principal, item))):
+            proposals.append(pid)
+            allowed.add(item["ref"])
+            if meta.get("kind") == "knowledge_new":
+                allowed.add(meta["target_ref"])
     if scope is None:
         subprocess.run(["git", "--git-dir", str(store.repo), "bundle", "create", "-q", str(out / "repo.bundle"),
                         "refs/heads/main"], check=True, capture_output=True)
-        knowledge_ids = sorted(m.knowledge_objects())
     else:
-        unknown = set(scope) - set(m.collections)
-        if unknown:
+        if set(scope) - set(m.collections):
             raise KeelError(400, "unknown_collection")
         files = store.snapshot(head)
-        for path, data in files.items():
-            if path.startswith("knowledge/") and path.endswith(".md"):
-                meta, _ = split_frontmatter(data.decode())
-                if meta.get("collection") in scope:
-                    knowledge_ids.append(meta["id"])
-                    _write(out / "repo" / path, data)
-        for path in ("system/keel.yaml", "system/classification.yaml"):
+        for pid in proposals:
+            _write(out / "repo/proposals" / (pid + ".md"), files[f"proposals/{pid}.md"])
+        for kid in knowledge_ids:
+            _write(out / "repo/knowledge" / (kid + ".md"), files[f"knowledge/{kid}.md"])
+        for path in ("system/keel.yaml", "system/retention.yaml"):
             _write(out / "repo" / path, files[path])
-        cols = [c for c in m.collections.values() if c["id"] in scope]
+        classification = safe_yaml(files["system/classification.yaml"])
+        classes = {m.collection_class(c) for c in scope}
+        classification["data_classes"] = [c for c in classification.get("data_classes", []) if c["id"] in classes]
+        _write(out / "repo/system/classification.yaml", yaml.safe_dump(classification, sort_keys=False).encode())
+        cols = [dict(c) for c in m.collections.values() if c["id"] in scope]
         _write(out / "repo/system/collections.yaml", yaml.safe_dump({"collections": cols}, sort_keys=False).encode())
-        knowledge_ids.sort()
-    in_scope_refs |= {ref("knowledge", k) for k in knowledge_ids}
-    for meta in store.all_original_meta():
-        if _in_scope(meta["collection"], scope):
-            original_ids.append(meta["id"])
-            in_scope_refs.add(ref("originals", meta["id"]))
+        # Resolve editing/provenance identities without transferring any decision rights or grants.
+        role_ids = {a for c in cols for a in c.get("editing_authority", []) if a in m.roles}
+        _write(out / "repo/system/roles.yaml", yaml.safe_dump({"roles": [
+            {"id": r, "name": m.roles[r].get("name", r)} for r in sorted(role_ids)]}, sort_keys=False).encode())
+        actor_ids = {a for c in cols for a in c.get("editing_authority", []) if a in m.actors}
+        actor_ids |= {m.proposals()[pid][0].get("author_subject") for pid in proposals} & set(m.actors)
+        actor_ids |= {a for a in m.actors if m.actor_roles(a) & role_ids}
+        for actor in sorted(actor_ids):
+            data = {"id": actor, "name": m.actors[actor].get("name", actor), "principal_type": "human",
+                    "roles": sorted(m.actor_roles(actor) & role_ids)}
+            _write(out / "repo/system/actors" / (actor + ".yaml"), yaml.safe_dump(data, sort_keys=False).encode())
+        questions = [q for q in m.grounding if set(q.get("expected_refs", [])) <= allowed]
+        _write(out / "repo/system/checks/grounding.yaml", yaml.safe_dump({"questions": questions}, sort_keys=False).encode())
+    for item in selected:
+        if item["kind"] == "original":
+            meta = item["meta"]
             blob = store.original_path(meta["sha256"])
             _write(out / "originals" / blob.relative_to(store.originals), blob.read_bytes())
-            src = store.originals / "meta" / f"{meta['id']}.json"
-            _write(out / "originals/meta" / src.name, src.read_bytes())
-    events = 0
-    if scope is None:
-        for f in store.events.files():
-            _write(out / "events" / f.relative_to(store.events.dir), f.read_bytes())
-            events += len(f.read_bytes().splitlines())
-    else:
-        lines = [line for f in store.events.files() for line in f.read_bytes().splitlines()
-                 if _event_in_scope(json.loads(line), scope, in_scope_refs)]
-        events = len(lines)
-        _write(out / "events/events.jsonl", b"".join(x + b"\n" for x in lines))
-    audit = 0
-    if include_audit:
+            _write(out / "originals/meta" / (item["id"] + ".json"), canonical_json(meta))
+    # Scope projection deliberately excludes summaries, raw requests and mixed payloads.
+    events = []
+    for ev in store.events.records():
         if scope is None:
-            for f in store.audit.files():
-                _write(out / "audit" / f.relative_to(store.audit.dir), f.read_bytes())
-                audit += len(f.read_bytes().splitlines())
-        else:
-            lines = [line for f in store.audit.files() for line in f.read_bytes().splitlines()
-                     if {r["ref"] for r in json.loads(line).get("returned", [])} & in_scope_refs]
-            audit = len(lines)
-            _write(out / "audit/audit.jsonl", b"".join(x + b"\n" for x in lines))
+            events.append(ev)
+        elif ev.get("collection") in scope and _allowed_refs(ev, allowed):
+            projected = {k: ev[k] for k in ("event_id", "event_type", "event_time", "recorded_time", "collection",
+                         "sensitivity", "target_ref", "target_revision", "proposal_ref", "related_objects", "actors") if k in ev}
+            # Do not include records for invisible originals/proposals or higher sensitivity observations.
+            grants = service.grants_for(m, principal, "read") if principal else None
+            if principal and not service.covering_grant(m, grants, ev.get("collection"), ev.get("sensitivity")):
+                continue
+            projected["projection"] = {"source_sha256": sha256_hex(canonical_json(ev)),
+                                       "transformation": "scope_minimal_event_v1"}
+            events.append(projected)
+    event_count = _write_ledger(service, out / "events", events, "recorded_time")
+    audit = []
+    if include_audit:
+        retention = safe_yaml(m.files.get("system/retention.yaml", b"{}"))
+        days = retention.get("audit_stream", {}).get("retain_days")
+        if type(days) is not int or days < 0:
+            raise KeelError(422, "invalid_audit_retention")
+        cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+        for record in store.audit.records():
+            if parse_time(record["time"]) < cutoff:
+                continue
+            if scope is None:
+                audit.append(record)
+            else:
+                returned = [r for r in record.get("returned", []) if r["ref"] in allowed]
+                if returned:
+                    audit.append({"audit_id": record["audit_id"], "time": record["time"],
+                                  "record_type": record["record_type"], "returned": returned,
+                                  "projection": {"source_sha256": sha256_hex(canonical_json(record)),
+                                                 "transformation": "scope_receipt_v1"}})
+    audit_count = _write_ledger(service, out / "audit", audit, "time") if include_audit else 0
     reports = 0
     for report in sorted(store.intake.glob("*/import-report.json")):
         data = json.loads(report.read_text())
-        if scope is None or set(data.get("collections", [])) & set(scope):
+        if scope is None:
             for name in ("import-report.md", "import-report.json"):
                 _write(out / "intake" / report.parent.name / name, (report.parent / name).read_bytes())
             reports += 1
+        else:
+            imported = [i for i in data.get("imported", []) if i.get("ref") in allowed]
+            if imported:
+                projection = {"package_id": data["package_id"], "imported": imported,
+                              "collections": sorted({i["collection"] for i in imported}),
+                              "source_sha256": sha256_hex(report.read_bytes()), "transformation": "scope_report_v1"}
+                _write(out / "intake" / report.parent.name / "import-report.json", canonical_json(projection))
+                reports += 1
     (out / "REBUILD.md").write_text(REBUILD)
     checksums = {str(p.relative_to(out)): sha256_hex(p.read_bytes()) for p in sorted(out.rglob("*")) if p.is_file()}
-    manifest = {
-        "export_format_version": EXPORT_FORMAT_VERSION, "keel_version": KEEL_VERSION,
-        "entity_id": m.keel.get("entity_id"), "spec_version": m.keel.get("spec_version"),
-        "scope": "full" if scope is None else {"collections": scope}, "purpose": purpose,
-        "includes_audit": include_audit, "source_commit": head, "produced_at": utc_now(), "producing_request": producing,
-        "counts": {"knowledge_objects": len(knowledge_ids), "originals": len(original_ids), "events": events,
-                   "audit_records": audit, "import_reports": reports},
-        "ids": {"knowledge_objects": knowledge_ids, "originals": sorted(original_ids)},
-        "checksums": checksums,
-    }
-    (out / "manifest.yaml").write_text(yaml.safe_dump(manifest, sort_keys=False))
+    manifest = {"export_format_version": EXPORT_FORMAT_VERSION, "keel_version": KEEL_VERSION,
+                "entity_id": m.keel.get("entity_id"), "spec_version": m.keel.get("spec_version"),
+                "scope": "full" if scope is None else {"collections": scope}, "purpose": purpose,
+                "includes_audit": include_audit, "source_commit": head, "produced_at": utc_now(),
+                "producing_request": producing, "ledger_format": "authenticated_projection_chain_v1",
+                "counts": {"knowledge_objects": len(knowledge_ids), "originals": len(original_ids),
+                           "events": event_count, "audit_records": audit_count, "import_reports": reports},
+                "ids": {"knowledge_objects": knowledge_ids, "originals": original_ids, "proposals": sorted(proposals)},
+                "checksums": checksums}
+    manifest_bytes = yaml.safe_dump(manifest, sort_keys=False).encode()
+    (out / "manifest.yaml").write_bytes(manifest_bytes)
+    (out / "manifest.auth.json").write_bytes(canonical_json(store.events.authenticate_bytes(manifest_bytes)))
     return manifest
 
 
-def _event_in_scope(ev: dict, scope: list[str], refs: set[str]) -> bool:
-    return ev.get("collection") in scope or bool(set(ev.get("related_objects", [])) & refs)
+def _write_ledger(service, directory, records, time_field):
+    prev = "0" * 64
+    for record in records:
+        rec = {k: v for k, v in record.items() if k not in ("service_auth", "prev_hash")}
+        rec.setdefault("projection", {"source_sha256": sha256_hex(canonical_json(record)),
+                                      "transformation": "retained_record_v1"})
+        rec["prev_hash"] = prev
+        rec["service_auth"] = service.store.events.authenticate_bytes(canonical_json(rec))
+        line = canonical_json(rec)
+        prev = sha256_hex(line)
+        path = directory / parse_time(rec[time_field]).strftime("%Y/%m/%d.jsonl")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("ab") as fh:
+            fh.write(line + b"\n")
+    return len(records)
+
+
+def export(service: Service, p: Principal, body: dict, rid: str, idem: str) -> dict:
+    service.require_human(p, "exports")
+    m = service.model()
+    scope_in, purpose = body.get("scope"), body.get("purpose")
+    if not isinstance(purpose, str) or not purpose:
+        raise KeelError(400, "invalid_request", "purpose_required")
+    if scope_in == "full":
+        scope = None
+    elif isinstance(scope_in, dict) and isinstance(scope_in.get("collections"), list) and scope_in["collections"]:
+        scope = scope_in["collections"]
+    else:
+        raise KeelError(400, "invalid_request", "scope_must_be_full_or_collections")
+    include_audit = scope is None or bool(body.get("include_audit"))
+    for c in scope or ["*"]:
+        service.require_right(m, p, "export", collection=c)
+    if include_audit:
+        service.require_right(m, p, "audit")
+    grants = service.grants_for(m, p, "read")
+    if scope is None:
+        # History and unclassified governance records require universal current AND historical coverage.
+        service.require_right(m, p, "system")
+        history = service.store.git("rev-list", service.store.trusted_head()).split()
+        for head in history:
+            historical = SystemModel(service.store.snapshot(head))
+            for collection in historical.collections:
+                if not service.covering_grant(historical, grants, collection, historical.sensitivity_levels[-1]):
+                    raise KeelError(403, "outside_grant", "full_export_requires_history_read")
+    ex = new_id("ex")
+    out = service.store.derived / "exports" / ex
+    with service.store.write_lock():
+        manifest = build_export(service, out, scope, include_audit, purpose,
+                                {"request_id": rid, "actor_id": p.actor_id, "export_id": ex}, p)
+        items = [{"ref": ref("derived", ex) + "/" + rel, "sha256": sha}
+                 for rel, sha in manifest["checksums"].items()]
+        for name in ("manifest.yaml", "manifest.auth.json"):
+            items.append({"ref": ref("derived", ex) + "/" + name, "sha256": sha256_hex((out / name).read_bytes())})
+        crid = service.context_receipt(p, rid, purpose, items, [g.id for g in grants],
+                                      ["authorized_scope", "authenticated_projection_chain_v1", "audit_retention"], "exports")
+        xref = ref("derived", ex)
+        ev, line = service.emit("export_produced", p, rid, idem=idem, related=[xref], target_ref=xref,
+                               context_receipt_id=crid, scope=manifest["scope"], counts=manifest["counts"],
+                               manifest_sha256=sha256_hex((out / "manifest.yaml").read_bytes()), request=body)
+    rec = service.receipt(ev, [xref], "produced", service._readback_request(line), rid)
+    rec.update(manifest_sha256=ev["manifest_sha256"], counts=manifest["counts"], context_receipt_id=crid)
+    return rec
 
 
 def _write(path: Path, data: bytes) -> None:
@@ -123,51 +244,19 @@ def _write(path: Path, data: bytes) -> None:
     path.write_bytes(data)
 
 
-def export(service: Service, p: Principal, body: dict, rid: str, idem: str) -> dict:
-    """POST /v1/exports (RA §4.1, §8)."""
-    service.require_human(p, "exports")
-    m = service.model()
-    scope_in, purpose = body.get("scope"), body.get("purpose")
-    if not purpose:
-        raise KeelError(400, "invalid_request", "purpose_required")
-    if scope_in == "full":
-        scope = None
-    elif isinstance(scope_in, dict) and isinstance(scope_in.get("collections"), list) and scope_in["collections"]:
-        scope = list(scope_in["collections"])
-    else:
-        raise KeelError(400, "invalid_request", "scope_must_be_full_or_collections")
-    include_audit = scope is None or bool(body.get("include_audit"))
-    for c in scope or ["*"]:
-        service.require_right(m, p, "export", collection=None if c == "*" else c)
-    if scope is None and not m.has_right(p.actor_id, "export", collection="*"):
-        raise KeelError(403, "decision_right_missing", "full_export_right_required")
-    if include_audit:
-        service.require_right(m, p, "audit")
-    ex = new_id("ex")
-    out = service.store.derived / "exports" / ex
-    with service.store.write_lock():
-        manifest = build_export(service, out, scope, include_audit, purpose,
-                                {"request_id": rid, "actor_id": p.actor_id, "export_id": ex})
-        refs = [ref("knowledge", k) for k in manifest["ids"]["knowledge_objects"]] + \
-               [ref("originals", o) for o in manifest["ids"]["originals"]]
-        items = [{"ref": r, "sha256": ""} for r in refs]
-        crid = service.context_receipt(p, rid, purpose, items, [], ["exported_verbatim"], "exports")
-        xref = ref("derived", ex)
-        ev, line = service.emit("export_produced", p, rid, idem=idem, related=[xref], target_ref=xref,
-                                context_receipt_id=crid, scope=manifest["scope"], counts=manifest["counts"],
-                                manifest_sha256=sha256_hex((out / "manifest.yaml").read_bytes()), request=body)
-    rec = service.receipt(ev, [xref], "produced", sha256_hex(canonical_json(json.loads(line)["request"])), rid)
-    rec.update(manifest_sha256=ev["manifest_sha256"], counts=manifest["counts"], context_receipt_id=crid)
-    return rec
-
-
 # --------------------------------------------------------------------------- reconstruction
 
 
 def verify_bundle(out: Path) -> tuple[dict, list[str]]:
-    manifest = yaml.safe_load((out / "manifest.yaml").read_text())
+    manifest = safe_yaml((out / "manifest.yaml").read_text())
+    for rel in manifest.get("checksums", {}):
+        if not (out / rel).resolve().is_relative_to(out.resolve()) or (out / rel).is_symlink():
+            raise KeelError(422, "invalid_export_path")
     if manifest.get("export_format_version") != EXPORT_FORMAT_VERSION:
         raise KeelError(422, "unsupported_export_format_version")
+    actual = {str(p.relative_to(out)) for p in out.rglob("*") if p.is_file()} - {"manifest.yaml", "manifest.auth.json"}
+    if actual != set(manifest.get("checksums", {})):
+        raise KeelError(422, "export_file_set_mismatch")
     problems = [f"checksum mismatch: {rel}" for rel, sha in manifest["checksums"].items()
                 if not (out / rel).exists() or sha256_hex((out / rel).read_bytes()) != sha]
     return manifest, problems
@@ -176,6 +265,11 @@ def verify_bundle(out: Path) -> tuple[dict, list[str]]:
 def reconstruct(service: Service, out: Path, target: Path) -> tuple[Service, dict, list[str]]:
     """Rebuild a clean instance at `target` from export `out`; returns (instance, manifest, problems)."""
     manifest, problems = verify_bundle(out)
+    raw = (out / "manifest.yaml").read_bytes()
+    if not service.store.events.valid_auth(raw, json.loads((out / "manifest.auth.json").read_bytes())):
+        raise KeelError(422, "export_authentication_failed")
+    if problems:
+        raise KeelError(422, "export_checksum_failed")
     clean = Service(replace(service.settings, root=target, signing_key=service.settings.signing_key))
     st = clean.store
     if (out / "repo.bundle").exists():
@@ -189,9 +283,28 @@ def reconstruct(service: Service, out: Path, target: Path) -> tuple[Service, dic
         st.init_repo()
         files = {str(p.relative_to(out / "repo")): p.read_bytes() for p in (out / "repo").rglob("*") if p.is_file()}
         st.commit(files, f"Reconstructed from scoped export {manifest['producing_request'].get('export_id')}")
-    for zone in ("originals", "events", "audit", "intake"):
+    for zone in ("originals", "intake"):
         if (out / zone).exists():
             shutil.copytree(out / zone, target / zone, dirs_exist_ok=True)
+    for name in ("events", "audit"):
+        log = getattr(st, name)
+        previous = "0" * 64
+        for f in sorted((out / name).glob("*/*/*.jsonl")):
+            for line in f.read_bytes().splitlines():
+                record = json.loads(line)
+                auth = record.pop("service_auth", None)
+                if record.get("prev_hash") != previous or not service.store.events.valid_auth(canonical_json(record), auth):
+                    raise KeelError(422, "export_ledger_invalid")
+                previous = sha256_hex(line)
+                record.pop("prev_hash", None)
+                with st.write_lock():
+                    log.append(record, authenticated=True)
+        with st.write_lock():
+            for f in log.files():
+                log.anchor(st.signer, f)
+    from .checks import check_grounding
+    outcome = check_grounding(clean, record=False)
+    clean.set_health("retrieval", outcome["passed"], outcome["failed"])
     return clean, manifest, problems
 
 
@@ -210,7 +323,14 @@ def compare(source: Service, clean: Service, manifest: dict) -> list[str]:
     if sorted(origs) != manifest["ids"]["originals"]:
         problems.append("original ids differ")
     problems += clean.store.scrub_originals()
-    n_events = sum(len(f.read_bytes().splitlines()) for f in (clean.store.root / "events").rglob("*.jsonl"))
+    if sorted(m.proposals()) != manifest["ids"]["proposals"]:
+        problems.append("proposal ids differ")
+    for oid in manifest["ids"]["originals"]:
+        target = ref("originals", oid)
+        if source.status_index().get(target, "received") != clean.status_index().get(target, "received"):
+            problems.append("original status differs")
+    problems += clean.store.events.verify_authenticated() + clean.store.audit.verify_authenticated()
+    n_events = len(list(clean.store.events.records()))
     if n_events != manifest["counts"]["events"]:
         problems.append("event count differs")
     return problems

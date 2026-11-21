@@ -38,9 +38,19 @@ _REF = re.compile(r"^keel://(originals|events|knowledge|derived|system)/(.+)$")
 
 def parse_ref(value: str) -> tuple[str, str]:
     """Return (zone, id). A bare id is resolved by its prefix."""
+    if not isinstance(value, str):
+        raise KeelError(400, "invalid_ref")
     m = _REF.match(value)
     if m:
-        return m.group(1), m.group(2)
+        zone, ident = m.groups()
+        if zone == "system":
+            valid = re.fullmatch(r"[a-z][a-z0-9-]*(?:/[A-Za-z0-9_-]+)?", ident)
+        else:
+            prefixes = {"originals": "or", "knowledge": "(?:ko|pr)", "events": "ev", "derived": "(?:ex|dr)"}
+            valid = re.fullmatch(prefixes[zone] + r"_[A-Za-z0-9_-]+", ident)
+        if not valid:
+            raise KeelError(400, "invalid_ref")
+        return zone, ident
     prefix_zone = {"or": "originals", "ko": "knowledge", "pr": "knowledge", "ev": "events"}
     zone = prefix_zone.get(value.split("_", 1)[0])
     if zone is None or not re.fullmatch(r"[a-z]+_[A-Za-z0-9_\-]+", value):
@@ -50,7 +60,10 @@ def parse_ref(value: str) -> tuple[str, str]:
 
 def canonical_json(value: Any) -> bytes:
     """RFC 8785 (JCS) canonical form."""
-    return rfc8785.dumps(value)
+    try:
+        return rfc8785.dumps(value)
+    except (ValueError, TypeError, OverflowError, RecursionError) as exc:
+        raise KeelError(400, "invalid_request", "unsupported_json") from exc
 
 
 def sha256_hex(data: bytes) -> str:
@@ -72,7 +85,7 @@ def to_utc(value: str | None) -> str | None:
         return None
     try:
         dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError as exc:
+    except (ValueError, TypeError, AttributeError) as exc:
         raise KeelError(400, "invalid_timestamp") from exc
     if dt.tzinfo is None:
         raise KeelError(400, "timestamp_needs_offset")
@@ -92,7 +105,7 @@ def split_frontmatter(text: str) -> tuple[dict, str]:
     end = text.find("\n---\n", 4)
     if end < 0:
         return {}, text
-    meta = yaml.safe_load(text[4:end]) or {}
+    meta = safe_yaml(text[4:end])
     if not isinstance(meta, dict):
         raise KeelError(400, "invalid_frontmatter")
     return meta, text[end + 5:]
@@ -101,4 +114,31 @@ def split_frontmatter(text: str) -> tuple[dict, str]:
 def join_frontmatter(meta: dict, body: str) -> str:
     import yaml
 
-    return "---\n" + yaml.safe_dump(meta, sort_keys=False, allow_unicode=True) + "---\n" + body
+    class NoAliases(yaml.SafeDumper):
+        def ignore_aliases(self, data):
+            return True
+    return "---\n" + yaml.dump(meta, Dumper=NoAliases, sort_keys=False, allow_unicode=True) + "---\n" + body
+
+
+def safe_yaml(data):
+    """No aliases, bounded depth/token count, mappings only."""
+    import yaml
+    try:
+        depth = 0
+        for n, event in enumerate(yaml.parse(data)):
+            if n > 20000 or isinstance(event, yaml.AliasEvent):
+                raise KeelError(400, "invalid_request", "yaml_resource_limit")
+            if isinstance(event, (yaml.MappingStartEvent, yaml.SequenceStartEvent)):
+                depth += 1
+            if isinstance(event, (yaml.MappingEndEvent, yaml.SequenceEndEvent)):
+                depth -= 1
+            if depth > 24:
+                raise KeelError(400, "invalid_request", "yaml_resource_limit")
+        value = yaml.safe_load(data)
+        if value is None:
+            return {}
+        if not isinstance(value, dict):
+            raise KeelError(400, "invalid_request", "yaml_mapping_required")
+        return value
+    except (yaml.YAMLError, UnicodeError, ValueError, RecursionError) as exc:
+        raise KeelError(400, "invalid_request", "malformed_yaml") from exc

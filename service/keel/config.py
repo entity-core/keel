@@ -11,6 +11,7 @@ from pathlib import Path
 class Settings:
     root: Path
     signing_key: Path | None = None          # SSH private key used to sign commits and chain heads
+    development: bool = False                 # explicit opt-out; never infer from loopback
     bind_host: str = "127.0.0.1"
     port: int = 8443
     tls_cert: Path | None = None
@@ -33,6 +34,7 @@ class Settings:
         values = dict(
             root=Path(root),
             signing_key=path("KEEL_SIGNING_KEY"),
+            development=env.get("KEEL_DEVELOPMENT") == "1",
             bind_host=env.get("KEEL_BIND_HOST", "127.0.0.1"),
             port=int(env.get("KEEL_PORT", "8443")),
             tls_cert=path("KEEL_TLS_CERT"),

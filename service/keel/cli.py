@@ -32,7 +32,7 @@ def cmd_serve(args) -> int:
             loopback = ipaddress.ip_address(settings.bind_host).is_loopback
         except ValueError:
             loopback = settings.bind_host == "localhost"
-        if not loopback:
+        if not loopback or not settings.development:
             print("refusing to serve plain HTTP on a non-loopback address; set KEEL_TLS_CERT and KEEL_TLS_KEY",
                   file=sys.stderr)
             return 2
@@ -90,12 +90,27 @@ def cmd_issue_credential(args) -> int:
     return 0
 
 
+def cmd_enroll_human(args) -> int:
+    service = _service(args)
+    if not service.model().is_human(args.actor_id):
+        return 1
+    _break_glass(service, args, "subject_enrollment_identity_verified", args.actor_id)
+    # Operator verifies subject identity and delivers this code exclusively to the subject.
+    print(yaml.safe_dump(service.create_enrollment(args.actor_id, None), sort_keys=False))
+    return 0
+
+
 def cmd_anchor(args) -> int:
     service = _service(args)
     st = service.store
     if not st.signer.enabled:
         print("WARNING: no signing key configured; anchors are written unsigned", file=sys.stderr)
     with st.write_lock():
+        from .checks import check_storage
+        result = check_storage(service, record=False, require_completed=False)
+        if not result["passed"]:
+            print("refused: storage integrity failed before anchoring", file=sys.stderr)
+            return 1
         docs = [log.anchor(st.signer, f) for log in (st.events, st.audit) for f in log.files()]
     print(json.dumps(docs, indent=1))
     return 0
@@ -144,7 +159,8 @@ def main(argv: list[str] | None = None) -> int:
     b.add_argument("--founding-decision", required=True)
     b.set_defaults(fn=cmd_bootstrap)
     for name, fn, arg in (("revoke-credential", cmd_revoke_credential, "credential_id"),
-                          ("issue-credential", cmd_issue_credential, "actor_id")):
+                          ("issue-credential", cmd_issue_credential, "actor_id"),
+                          ("enroll-human", cmd_enroll_human, "actor_id")):
         x = asub.add_parser(name, help=f"break-glass: {name.replace('-', ' ')}")
         x.add_argument(arg)
         x.add_argument("--operator", required=True)

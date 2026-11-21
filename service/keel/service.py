@@ -9,6 +9,7 @@ import base64
 import json
 import secrets as pysecrets
 import time
+from functools import wraps
 from collections import defaultdict, deque
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,12 +17,13 @@ from typing import Any, Callable
 
 import yaml
 
+from .validation import validate_request
 from .config import Settings
 from .model import (DECISION_RIGHT_KINDS, GRANT_OPERATIONS, SYSTEM_DIRS, TEXT_FILES, Grant, SystemModel,
                     grant_from_dict, system_path)
 from .search import bm25, excerpt
 from .storage import Store
-from .util import (KeelError, canonical_json, git_blob_sha, join_frontmatter, new_id, parse_ref, ref,
+from .util import (safe_yaml, KeelError, canonical_json, git_blob_sha, join_frontmatter, new_id, parse_ref, ref,
                    sha256_hex, split_frontmatter, to_utc, utc_now)
 
 KEEL_VERSION = "0.1.0"
@@ -46,7 +48,7 @@ FUNCTIONS = ["contract_service", "intake", "retrieval", "governance", "audit", "
 SECRET_PATTERNS = [
     rb"-----BEGIN [A-Z ]*PRIVATE KEY-----", rb"\bAKIA[0-9A-Z]{16}\b", rb"\bgh[pousr]_[A-Za-z0-9]{30,}\b",
     rb"\bxox[abpr]-[A-Za-z0-9-]{10,}\b", rb"\bsk-[A-Za-z0-9_\-]{20,}\b", rb"\bkeel_[A-Za-z0-9_\-]{30,}\b",
-    rb"(?i)\b(password|passwd|secret|api[_-]?key)\s*[:=]\s*\S{8,}",
+    rb"(?i)\b(password|passwd|secret|api[_-]?key)\s*[\"']?\s*[:=]\s*\S{8,}",
 ]
 
 
@@ -85,16 +87,29 @@ class Principal:
 SERVICE_ACTOR = [{"actor_id": "keel_service", "principal_type": "service", "role": "recorder"}]
 
 
+def coordinated(fn):
+    @wraps(fn)
+    def run(self, *args, **kwargs):
+        with self.store.write_lock():
+            return fn(self, *args, **kwargs)
+    return run
+
+
 class Service:
     def __init__(self, settings: Settings):
         self.settings = settings
         self.store = Store(settings)
         self._models: dict[str, SystemModel] = {}
-        self._auth_failures: deque[float] = deque()
+        self._auth_failures: deque[float] = deque(maxlen=settings.auth_failure_incident_threshold)
+        self._preauth: deque[float] = deque()
+        self._auth_summary_epoch = 0.0
+        self._foreign_seen = set()
+        self._ref_state = None
         self._rate: dict[str, deque[float]] = defaultdict(deque)
         self._status_cache: tuple[str, dict] | None = None
 
     # ================================================================== state
+    @coordinated
     def model(self) -> SystemModel:
         self.guard_repository()
         head = self.store.trusted_head()
@@ -104,10 +119,17 @@ class Service:
 
     def guard_repository(self) -> None:
         """A commit the service did not make confers nothing and raises an incident at once (RA §3.1)."""
-        if not self.store.repo_exists() or self.store.branch_head() == self.store.trusted_head():
+        if not self.store.repo_exists():
             return
         with self.store.write_lock():
-            foreign = self.store.quarantine_foreign_tip()
+            state = self.store.git("for-each-ref", "--format=%(refname) %(objectname)", "refs/heads", "refs/tags")
+            if state == self._ref_state and self.store.branch_head() == self.store.trusted_head():
+                return
+            self._ref_state = state
+            foreign = set(self.store.foreign_commits()) - self._foreign_seen
+            foreign |= set(self.store.quarantine_foreign_tip())
+            self._foreign_seen.update(foreign)
+            foreign = sorted(foreign)
             if foreign:
                 aid = self.audit("incident_candidate", None, incident_type="foreign_commit", commits=foreign)
                 self.emit("incident_recorded", None, None, incident_type="foreign_commit",
@@ -130,10 +152,12 @@ class Service:
             "source": source or {"source_type": "keel_contract", "source_ref": rid},
             "actors": p.actors(role) if p else SERVICE_ACTOR,
             "sensitivity": sensitivity, "collection": collection, "related_objects": list(related),
-            "idempotency_key": idem, "grant_id": grant_id, "processor": None, "request_id": rid, **details,
+            "idempotency_key": ("sha256:" + sha256_hex(idem.encode())) if idem and scan_for_secrets(idem.encode()) else idem, "grant_id": grant_id, "processor": None, "request_id": rid, **details,
         }
         with self.store.write_lock():
-            _, line = self.store.events.append(ev)
+            if scan_for_secrets(canonical_json(ev)):
+                raise KeelError(422, "refused_by_policy", "credential_material")
+            _, line = self.store.events.append(ev, authenticated=True)
         return ev, line
 
     def audit(self, record_type: str, p: Principal | None, **fields) -> str:
@@ -142,7 +166,9 @@ class Service:
                "agent_definition": p.agent_definition if p else None,
                "runtime": p.runtime_id if p else None, **fields}
         with self.store.write_lock():
-            self.store.audit.append(rec)
+            if scan_for_secrets(canonical_json(rec)):
+                raise KeelError(422, "refused_by_policy", "credential_material")
+            self.store.audit.append(rec, authenticated=True)
         return rec["audit_id"]
 
     def context_receipt(self, p: Principal, rid: str, purpose: str | None, items: list[dict],
@@ -164,7 +190,14 @@ class Service:
                 "request_id": rid}
 
     # ================================================================== auth
+    @coordinated
     def authenticate(self, token: str | None, rid: str) -> Principal:
+        now = time.monotonic()
+        while self._preauth and self._preauth[0] < now - 60:
+            self._preauth.popleft()
+        if len(self._preauth) >= self.settings.rate_limit_per_minute:
+            raise KeelError(429, "rate_limited")
+        self._preauth.append(now)
         creds = self.store.secret_load("credentials.json", {})
         h = sha256_hex(token.encode()) if token else None
         rec = next((c for c in creds.values() if h and pysecrets.compare_digest(c["hash"], h)), None)
@@ -176,13 +209,14 @@ class Service:
         elif rec.get("expires_at") and to_utc(rec["expires_at"]) <= utc_now():
             reason = "expired"
         if reason:
-            self.audit("auth", None, outcome="refused", reason=reason, request_id=rid,
-                       credential_id=rec["id"] if rec else None)
             self._count_auth_failure(rid)
             raise KeelError(401, "unauthenticated", reason)
         p = Principal(credential_id=rec["id"], principal_type=rec["principal_type"], actor_id=rec.get("actor_id"),
                       agent_definition=rec.get("agent_definition"), runtime_id=rec.get("runtime_id"),
                       expires_at=rec.get("expires_at"))
+        m = self.model()
+        if p.principal_type == "agent_runtime" and m.agents.get(p.subject, {}).get("state", "active") != "active":
+            raise KeelError(401, "unauthenticated", "agent_definition_inactive")
         self._rate_limit(p)
         return p
 
@@ -192,7 +226,8 @@ class Service:
         q.append(now)
         while q and q[0] < now - 300:
             q.popleft()
-        if len(q) == self.settings.auth_failure_incident_threshold:
+        if len(q) == self.settings.auth_failure_incident_threshold and now - self._auth_summary_epoch >= 300:
+            self._auth_summary_epoch = now
             self.incident("repeated_authentication_failure", None, rid, failures=len(q), window_seconds=300)
 
     def _rate_limit(self, p: Principal) -> None:
@@ -207,6 +242,8 @@ class Service:
     # ================================================================== authorization helpers
     def grants_for(self, m: SystemModel, p: Principal, op: str, grant_id: str | None = None,
                    rid: str | None = None) -> list[Grant]:
+        if p.principal_type == "agent_runtime" and m.agents.get(p.subject, {}).get("state", "active") != "active":
+            return []
         held = m.grants_for(p.subject)
         if grant_id:
             g = m.grants.get(grant_id)
@@ -259,6 +296,13 @@ class Service:
             raise KeelError(400, "idempotency_key_required")
         index_key = sha256_hex(f"{p.caller_id}\n{endpoint}\n{key}".encode())
         body_hash = sha256_hex(body)
+        if body:
+            parsed = json.loads(body)
+            validate_request(parsed, endpoint)
+            # Item bodies have a separate removable quarantine path. All metadata is refused before persistence.
+            screened = {k: v for k, v in parsed.items() if k not in ("item", "package_base64", "enrollment_code")}
+            if scan_for_secrets(canonical_json(screened)):
+                raise KeelError(422, "refused_by_policy", "credential_material")
         with self.store.write_lock():
             index = self.store.secret_load("idempotency.json", {})
             if index_key in index:
@@ -270,27 +314,41 @@ class Service:
                                     **{k: v for k, v in entry["response"].items()
                                        if k not in ("error", "reason_code", "request_id")})
                 return dict(entry["response"], replayed=True)
+            self.store.begin_transaction({"key": index_key, "body_sha256": body_hash, "endpoint": endpoint})
             try:
                 response = fn()
                 status = 200
                 stored = redact(response) if redact else response
             except KeelError as e:
-                if not e.extra.pop("_store", False):
-                    raise
+                keep = e.extra.pop("_store", False) or e.reason_code == "credential_material_quarantined"
+                if not keep:
+                    self.store.recover_transaction()
+                    self._models = {}
+                    self._status_cache = None
+                    self.store.begin_transaction({"key": index_key, "body_sha256": body_hash, "endpoint": endpoint})
                 status = e.status
                 stored = {"error": e.error, "reason_code": e.reason_code, **e.extra}
                 response = None
                 err = e
+            except BaseException:
+                self.store.recover_transaction()
+                self._models = {}
+                self._status_cache = None
+                raise
             index[index_key] = {"body_sha256": body_hash, "status": status, "response": stored,
                                 "endpoint": endpoint, "time": utc_now()}
             self.store.secret_save("idempotency.json", index)
+            self.store.finish_transaction()
             if response is None:
                 raise err
             return response
 
     # ================================================================== status index (derived)
+    @coordinated
     def status_index(self) -> dict[str, str]:
         """Status of originals and other non-knowledge items, rebuilt from acceptance events (RA §3.7)."""
+        if self.store.events.verify_authenticated():
+            raise KeelError(503, "keel_blocked", "ledger_integrity_failed")
         head = self.store.events.head()
         if self._status_cache and self._status_cache[0] == head:
             return self._status_cache[1]
@@ -339,10 +397,12 @@ class Service:
     def visible(self, m: SystemModel, p: Principal, item: dict, grants: list[Grant] | None = None) -> Grant | bool:
         """The grant that makes the item visible, True for system proposals visible by role, or False."""
         if item["kind"] == "proposal" and item["meta"]["kind"] == "system_change":
-            if item["meta"].get("author_subject") == p.subject:
-                return True
-            return p.principal_type == "human" and any(
-                m.rights_of(p.actor_id, k) for k in ("system", "grant_issue"))
+            active = self.grants_for(m, p, "read")
+            if not active:
+                return False
+            g = self.covering_grant(m, active, item["collection"], item["sensitivity"])
+            return g or (p.principal_type == "human" and any(
+                m.rights_of(p.actor_id, k) for k in ("system", "grant_issue")))
         grants = grants if grants is not None else self.grants_for(m, p, "read")
         return self.covering_grant(m, grants, item["collection"], item["sensitivity"]) or False
 
@@ -378,7 +438,9 @@ class Service:
                 view["content"] = item["body"]
         return view
 
+    @coordinated
     def get_item(self, p: Principal, target: str, rid: str) -> dict:
+        self.require_context_health(p)
         m = self.model()
         item, g = self.get_visible(m, p, target)
         view = self.item_view(item, with_content=True)
@@ -399,8 +461,10 @@ class Service:
         items += [self.resolve(m, f"keel://originals/{o['id']}") for o in self.store.all_original_meta()]
         return items
 
+    @coordinated
     def list_items(self, p: Principal, rid: str, collection: str | None, status: str | None,
                    cursor: str | None, limit: int) -> dict:
+        self.require_context_health(p)
         m = self.model()
         grants = self.grants_for(m, p, "read")
         out, used = [], []
@@ -427,7 +491,14 @@ class Service:
     def retrieval_healthy(self) -> bool:
         health = json.loads((self.store.derived / "health.json").read_text()) \
             if (self.store.derived / "health.json").exists() else {}
-        return health.get("retrieval", {}).get("healthy", True) is not False
+        h = health.get("retrieval", {})
+        return h.get("healthy") is True and time.time() - h.get("checked_epoch", 0) < 26 * 3600
+
+    def require_context_health(self, p):
+        if not self.retrieval_healthy():
+            m = self.model()
+            if p.principal_type != "human" or not (m.has_right(p.actor_id, "system") or m.has_right(p.actor_id, "audit")):
+                raise KeelError(503, "keel_blocked", "retrieval_unhealthy")
 
     def search(self, m: SystemModel, question: str, candidates: list[dict],
                limit: int = 10) -> tuple[list[tuple[dict, float]], dict[str, str]]:
@@ -445,12 +516,13 @@ class Service:
             by_ref[item["ref"]] = item
         return [(by_ref[r], s) for r, s in bm25(question, docs, limit=limit)], docs
 
+    @coordinated
     def retrieve(self, p: Principal, body: dict, rid: str) -> dict:
+        validate_request(body, "POST /v1/retrieve")
         question, purpose = body.get("question"), body.get("purpose")
         if not isinstance(question, str) or not question.strip() or not isinstance(purpose, str) or not purpose:
             raise KeelError(400, "invalid_request", "question_and_purpose_required")
-        if p.principal_type == "agent_runtime" and not self.retrieval_healthy():
-            raise KeelError(503, "keel_blocked", "retrieval_unhealthy")
+        self.require_context_health(p)
         m = self.model()
         grants = self.grants_for(m, p, "read", body.get("grant_id"), rid)
         cap = body.get("max_sensitivity")
@@ -472,7 +544,8 @@ class Service:
         open_revs = defaultdict(list)
         for pid, (meta, _) in m.proposals().items():
             if meta["kind"] == "knowledge_revision" and meta["state"] in ("open", "deferred"):
-                open_revs[meta["target_ref"]].append(ref("knowledge", pid))
+                if self.visible(m, p, self.resolve(m, ref("knowledge", pid)), grants):
+                    open_revs[meta["target_ref"]].append(ref("knowledge", pid))
         results = []
         for item, score in ranked:
             meta = item["meta"]
@@ -496,6 +569,7 @@ class Service:
         sensitivity = body.get("sensitivity") or m.collections.get(collection or "", {}).get(
             "default_sensitivity", "internal")
         g = self.require_grant(m, p, "ingest", collection, sensitivity, rid)
+        to_utc(body.get("source_original_time"))
         encoding = body.get("item_encoding", "json")
         if "item" not in body:
             raise KeelError(400, "invalid_request", "item_required")
@@ -519,6 +593,11 @@ class Service:
         source = body.get("source") or {}
         if not isinstance(source, dict):
             raise KeelError(400, "invalid_request", "source_must_be_object")
+        if m.collections[collection].get("authoritative_source") != "entity_keel":
+            if not all(isinstance(source.get(k), str) and source[k] for k in ("source_ref", "source_version")):
+                raise KeelError(422, "refused_by_policy", "external_source_version_required")
+        if scan_for_secrets(canonical_json({k: v for k, v in body.items() if k != "item"})):
+            raise KeelError(422, "refused_by_policy", "credential_material")
         if scan_for_secrets(data):
             self._quarantine(data, {"collection": collection, "request_id": rid, "reason": "credential_material"})
             self.audit("incident_candidate", p, incident_type="credential_material_in_ingest", request_id=rid)
@@ -529,7 +608,7 @@ class Service:
             meta = {"id": oid, "sha256": sha, "size": len(data), "media_type": media_type, "collection": collection,
                     "sensitivity": sensitivity, "title": body.get("title"), "source": source,
                     "source_original_time": body.get("source_original_time"), "received_time": utc_now(),
-                    "origin": "internal" if source.get("trust") == "internal" else "external_untrusted",
+                    "origin": "external_untrusted",
                     "received_by": p.actors("submitter"), "intake_package": staged_from}
             self.store.put_original_meta(meta)
             r = ref("originals", oid)
@@ -537,6 +616,10 @@ class Service:
                               collection=collection, related=[r], source={"source_type": source.get("source_type",
                               "contract_ingest"), "source_ref": source.get("source_ref")},
                               source_original_time=body.get("source_original_time"), target_ref=r, sha256=sha)
+        from .checks import check_grounding
+        # Health update is part of the same transaction, without adding a second ingest event.
+        result = check_grounding(self, record=False)
+        self.set_health("retrieval", result["passed"], result["failed"])
         return self.receipt(ev, [r], "received_preserved", sha256_hex(stored), rid)
 
     def _quarantine(self, data: bytes, info: dict) -> str:
@@ -546,6 +629,14 @@ class Service:
         (d / qid).write_bytes(data)
         (d / f"{qid}.json").write_text(json.dumps(info))
         return qid
+
+    def require_editor(self, m, p, collection):
+        col = m.collections.get(collection, {})
+        if col.get("authoritative_source") != "entity_keel":
+            raise KeelError(422, "refused_by_policy", "external_authority_reference_only")
+        actor = p.actor_id if p.principal_type == "human" else m.agents.get(p.subject, {}).get("owner")
+        if not ({actor} | m.actor_roles(actor)) & set(col.get("editing_authority", [])):
+            raise KeelError(403, "editing_authority_required")
 
     # ================================================================== knowledge
     @staticmethod
@@ -563,6 +654,11 @@ class Service:
         fm, text = split_frontmatter(content)
         meta = dict(body.get("metadata") or {})
         meta.update(fm)
+        # YAML-derived fields must obey the same schema as JSON metadata.
+        from .validation import validate_shape
+        validate_shape(meta)
+        if scan_for_secrets(canonical_json(meta)) or scan_for_secrets(text.encode()):
+            raise KeelError(422, "refused_by_policy", "credential_material")
         self._reject_server_fields(meta, current)
         return meta, text
 
@@ -574,6 +670,7 @@ class Service:
             if k in meta:
                 raise KeelError(422, "server_controlled_field", f"{k}_is_server_controlled")
         collection = body.get("collection")
+        self.require_editor(m, p, collection)
         sensitivity = body.get("sensitivity") or meta.pop("sensitivity", None) or m.collections.get(
             collection or "", {}).get("default_sensitivity", "internal")
         meta.pop("sensitivity", None)
@@ -589,6 +686,7 @@ class Service:
         item, _ = self.get_visible(m, p, f"keel://knowledge/{ko_id}")
         if item["kind"] != "knowledge":
             raise KeelError(404, "not_found")
+        self.require_editor(m, p, item["collection"])
         base = body.get("base_revision")
         if not isinstance(base, str):
             raise KeelError(400, "invalid_request", "base_revision_required")
@@ -650,6 +748,15 @@ class Service:
             pmeta.update(kind="decision", target_ref=None, decision=decision, collection=collection,
                          sensitivity=sensitivity, proposed_revision=sha256_hex(canonical_json(decision)))
         elif target.startswith("keel://system/"):
+            parse_ref(target)
+            collection = body.get("collection")
+            if collection is None:
+                active = self.grants_for(m, p, "propose")
+                collection = next((c for c in sorted(m.collections) if self.covering_grant(m, active, c, "internal")), None)
+            sensitivity = "internal"
+            if collection is None:
+                raise KeelError(403, "outside_grant", "no_propose_grant")
+            grant_id = self.require_grant(m, p, "propose", collection, sensitivity, rid).id
             sys_id = target.removeprefix("keel://system/")
             path = system_path(sys_id)
             if path is None or sys_id in ("keel", "founding-decision"):
@@ -665,7 +772,7 @@ class Service:
                 new = yaml.safe_dump(content, sort_keys=False, allow_unicode=True).encode()
             text = new.decode()
             current = m.files.get(path)
-            pmeta.update(kind="system_change", target_ref=target, system_path=path, collection=None,
+            pmeta.update(kind="system_change", target_ref=target, system_path=path, collection=collection,
                          sensitivity="internal", base_revision=git_blob_sha(current) if current is not None else None,
                          proposed_revision=git_blob_sha(new), active=False)
         else:
@@ -687,7 +794,9 @@ class Service:
                               target_ref=pref, commit=head)
         return self.receipt(ev, [pref], "proposed", sha256_hex(canonical_json(stored)), rid)
 
+    @coordinated
     def list_proposals(self, p: Principal, rid: str, state: str | None) -> dict:
+        self.require_context_health(p)
         m = self.model()
         grants = self.grants_for(m, p, "read")
         out, used, listed = [], [], []
@@ -727,7 +836,11 @@ class Service:
             ev, line = self.emit(OUTCOMES[outcome], p, rid, idem=idem, role="approver",
                                  sensitivity=item["sensitivity"], collection=item["collection"],
                                  related=[item["ref"]], target_ref=item["ref"], target_revision=revision,
-                                 reason=body.get("reason"), request=body)
+                                 reason=body.get("reason"), request=body,
+                                 source_adoption=({"source_ref": item["meta"]["source"].get("source_ref"),
+                                                   "source_version": item["meta"]["source"].get("source_version"),
+                                                   "sha256": item["sha256"]}
+                                                  if m.collections[item["collection"]].get("authoritative_source") != "entity_keel" else None))
             return self.receipt(ev, [item["ref"]], outcome, self._readback_request(line), rid)
         meta = item["meta"]
         if meta["state"] not in ("open", "deferred"):
@@ -763,6 +876,8 @@ class Service:
     def _accept_knowledge(self, m, p, item, outcome, body, rid, idem) -> dict:
         meta = item["meta"]
         self.require_right(m, p, "accept", collection=meta["collection"])
+        if outcome == "accepted":
+            self.require_editor(m, p, meta["collection"])
         target_ref = meta["target_ref"]
         ko_id = parse_ref(target_ref)[1]
         current = m.knowledge_objects().get(ko_id)
@@ -839,8 +954,8 @@ class Service:
                                    git_blob_sha(current) if current is not None else None)
             changes[path] = new
             if not path.endswith(".md"):
-                content = yaml.safe_load(new) or {}
-                self._validate_system_change(m, p, sys_id, kind, ident, content, changes, extra_events)
+                content = safe_yaml(new)
+                self._validate_system_change(m, p, sys_id, kind, ident, content, changes, extra_events, meta.get("author_subject"))
             trial = dict(m.files, **{k: v for k, v in changes.items() if v is not None})
             try:
                 SystemModel(trial)
@@ -862,7 +977,7 @@ class Service:
                 self.emit(et, p, rid, role="approver", commit=head, **fields)
         return self.receipt(ev, [meta["target_ref"], item["ref"]], outcome, self._readback_request(line), rid)
 
-    def _validate_system_change(self, m, p, sys_id, kind, ident, content, changes, extra_events) -> None:
+    def _validate_system_change(self, m, p, sys_id, kind, ident, content, changes, extra_events, proposer=None) -> None:
         multi = not self.single_member_governance(m)
         me = p.actor_id
         if kind == "grant":
@@ -870,7 +985,7 @@ class Service:
                 raise KeelError(400, "invalid_request", "grant_id_and_actor_required")
             g = grant_from_dict(content)
             grantee_owner = m.agents.get(g.actor, {}).get("owner")
-            if multi and me in (g.actor, grantee_owner):
+            if multi and (me in (g.actor, grantee_owner) or me not in m.governance_layer):
                 raise KeelError(422, "refused_by_policy", "self_approval_refused")
             if g.state == "active":
                 self._check_grant_within_issuer(m, p, g)
@@ -884,7 +999,7 @@ class Service:
             if unknown:
                 raise KeelError(422, "refused_by_policy", "processor_not_permitted")
             old = m.agents.get(ident)
-            material = ("data_classes", "processors", "output_recipients", "retention")
+            material = ("data_classes", "processors", "output_recipients", "retention", "state")
             if old and any(old.get(k) != content.get(k) for k in material):
                 for g in m.grants_for(ident):
                     if g.state == "active":
@@ -893,14 +1008,38 @@ class Service:
                             sort_keys=False).encode()
                         extra_events.append(("access_changed", {"target_ref": ref("system", f"grant/{g.id}"),
                                                                 "change": "suspended"}))
+        elif sys_id == "collections":
+            if me not in m.governance_layer:
+                raise KeelError(403, "governance_member_required")
+            for col in content.get("collections", []):
+                old = m.collections.get(col["id"])
+                if old and old.get("authoritative_source") != col.get("authoritative_source"):
+                    transfer = col.get("authority_transfer", {})
+                    if (transfer.get("from") != old.get("authoritative_source") or
+                        transfer.get("to") != col.get("authoritative_source") or
+                        not transfer.get("source_version") or not transfer.get("source_ref") or
+                        not col.get("editing_authority") or transfer.get("requested_by") != proposer or
+                        (multi and (transfer.get("requested_by") == me or transfer.get("requested_by") not in m.governance_layer))):
+                        raise KeelError(422, "refused_by_policy", "authority_transfer_required")
+                    extra_events.append(("authority_transferred", {"collection": col["id"], "transfer": transfer}))
         elif kind == "actor" and ident == me and multi:
             if set(content.get("roles", [])) - m.actor_roles(me):
                 raise KeelError(422, "refused_by_policy", "self_approval_refused")
         elif sys_id == "decision-rights" and multi:
             trial = SystemModel(dict(m.files, **{"system/decision-rights.yaml": changes["system/decision-rights.yaml"]}))
+            collections = set(m.collections) | set(trial.collections) | {"__future_collection__"}
+            types = {"__future_decision_type__"}
+            for right in m.decision_rights + trial.decision_rights:
+                for key, values in (right.get("scope") or {}).items():
+                    target = collections if key == "collections" else types
+                    if isinstance(values, list):
+                        target.update(v for v in values if v != "*")
             for k in DECISION_RIGHT_KINDS:
-                if len(trial.rights_of(me, k)) > len(m.rights_of(me, k)):
-                    raise KeelError(422, "refused_by_policy", "self_approval_refused")
+                for collection in collections:
+                    for decision_type in types:
+                        if (trial.has_right(me, k, collection, decision_type) and
+                            not m.has_right(me, k, collection, decision_type)):
+                            raise KeelError(422, "refused_by_policy", "self_approval_refused")
             if set(trial.governance_layer) != set(m.governance_layer) and me not in m.governance_layer:
                 raise KeelError(422, "refused_by_policy", "governance_change_requires_member")
 
@@ -933,6 +1072,10 @@ class Service:
                 continue
             if own.expires_at and (not g.expires_at or to_utc(_iso(g.expires_at)) > to_utc(_iso(own.expires_at))):
                 continue
+            if own.output_recipients and (not g.output_recipients or not set(g.output_recipients) <= set(own.output_recipients)):
+                continue
+            if own.retention and g.retention != own.retention:
+                continue  # no ordering is assumed for unknown retention labels
             return
         raise KeelError(403, "outside_grant", "grant_exceeds_issuer")
 
@@ -958,6 +1101,8 @@ class Service:
         if actor == p.actor_id or (agent and agent.get("owner") == p.actor_id):
             if not self.single_member_governance(m):
                 raise KeelError(422, "refused_by_policy", "self_grant_requires_second_governance_member")
+        if not self.single_member_governance(m) and p.actor_id not in m.governance_layer:
+            raise KeelError(422, "refused_by_policy", "second_governance_member_required")
         gid = new_id("gr")
         record = {"id": gid, "actor": actor, "granted_by": p.actor_id, "purpose": body["purpose"],
                   "data_classes": classes, "operations": ops, "max_sensitivity": max_s,
@@ -1001,6 +1146,8 @@ class Service:
     def issue_credential(self, principal: str, m: SystemModel, *, expires_at: str | None = None,
                          label: str | None = None) -> tuple[dict, str]:
         """Create a credential record (hash only) and return (record, token). Caller holds the lock."""
+        if scan_for_secrets(canonical_json({"label": label, "expires_at": expires_at})):
+            raise KeelError(422, "refused_by_policy", "credential_material")
         token = "keel_" + pysecrets.token_urlsafe(32)
         cid = new_id("cr")
         if m.is_human(principal):
@@ -1020,14 +1167,24 @@ class Service:
     def credential_issue(self, p: Principal, body: dict, rid: str, idem: str) -> dict:
         self.require_human(p, "credentials")
         m = self.model()
-        self.require_right(m, p, "grant_issue")
         principal = body.get("principal")
+        if m.is_human(principal):
+            if principal != p.actor_id:
+                raise KeelError(403, "human_credential_subject_only")
+        else:
+            self.require_right(m, p, "grant_issue")
         agent = m.agents.get(principal or "")
         if agent and agent.get("state", "active") != "active":
             raise KeelError(422, "refused_by_policy", "agent_definition_inactive")
         if body.get("expires_at"):
             to_utc(body["expires_at"])
         with self.store.write_lock():
+            if m.is_human(principal):
+                creds = self.store.secret_load("credentials.json", {})
+                for c in creds.values():
+                    if c.get("actor_id") == principal:
+                        c["revoked_at"] = utc_now()
+                self.store.secret_save("credentials.json", creds)
             rec, token = self.issue_credential(principal, m, expires_at=body.get("expires_at"),
                                                label=body.get("runtime"))
             cref = ref("system", f"credential/{rec['id']}")
@@ -1038,6 +1195,80 @@ class Service:
         out["credential"] = {"id": rec["id"], "token": token, "principal_type": rec["principal_type"],
                              "runtime_id": rec.get("runtime_id"), "expires_at": rec.get("expires_at")}
         return out
+
+    def limit_enrollment_attempts(self):
+        now = time.monotonic()
+        while self._preauth and self._preauth[0] < now - 60:
+            self._preauth.popleft()
+        if len(self._preauth) >= self.settings.rate_limit_per_minute:
+            raise KeelError(429, "rate_limited")
+        self._preauth.append(now)
+
+    def enrollment_start(self, p, rid):
+        self.require_human(p, "human_enrollment")
+        return self.create_enrollment(p.actor_id, rid)
+
+    def create_enrollment(self, subject, rid):
+        """Subject-authenticated enrollment, or audited host CLI identity verification."""
+        if not self.model().is_human(subject):
+            raise KeelError(400, "unknown_principal")
+        code = pysecrets.token_urlsafe(32)
+        eid = new_id("en")
+        with self.store.write_lock():
+            entries = self.store.secret_load("enrollments.json", {})
+            entries[eid] = {"subject": subject, "code_hash": sha256_hex(code.encode()), "approved_by": None,
+                            "expires_epoch": time.time() + 1800, "redeemed": False}
+            self.store.secret_save("enrollments.json", entries)
+            self.emit("access_changed", None, rid, change="enrollment_requested", enrollment_id=eid, subject=subject)
+        return {"enrollment_id": eid, "enrollment_code": code, "expires_in_seconds": 1800}
+
+    def enrollment_approve(self, p, eid, rid):
+        self.require_human(p, "human_recovery")
+        m = self.model()
+        if p.actor_id not in m.governance_layer:
+            raise KeelError(403, "governance_member_required")
+        with self.store.write_lock():
+            entries = self.store.secret_load("enrollments.json", {})
+            e = entries.get(eid)
+            if not e or e["redeemed"] or e["expires_epoch"] < time.time():
+                raise KeelError(404, "not_found")
+            if e["subject"] == p.actor_id:
+                raise KeelError(403, "second_governance_member_required")
+            e["approved_by"] = p.actor_id
+            self.store.secret_save("enrollments.json", entries)
+            self.emit("access_changed", p, rid, change="enrollment_approved", enrollment_id=eid, subject=e["subject"])
+        return {"enrollment_id": eid, "approved": True}
+
+    @coordinated
+    def enrollment_redeem(self, eid, code, subject, rid):
+        # A one-time subject-held code is the independent authentication factor. The approver never has it.
+        with self.store.write_lock():
+            entries = self.store.secret_load("enrollments.json", {})
+            e = entries.get(eid)
+            if (not isinstance(code, str) or not e or e["subject"] != subject or e["redeemed"] or
+                e["expires_epoch"] < time.time() or not e["approved_by"] or
+                not pysecrets.compare_digest(e["code_hash"], sha256_hex(code.encode()))):
+                raise KeelError(403, "enrollment_refused")
+            m = self.model()
+            if e["approved_by"] not in m.governance_layer or not m.is_human(subject):
+                raise KeelError(403, "enrollment_refused")
+            self.store.begin_transaction({"enrollment_id": eid})
+            try:
+                e["redeemed"] = True
+                self.store.secret_save("enrollments.json", entries)
+                creds = self.store.secret_load("credentials.json", {})
+                for c in creds.values():
+                    if c.get("actor_id") == subject:
+                        c["revoked_at"] = utc_now()
+                self.store.secret_save("credentials.json", creds)
+                rec, token = self.issue_credential(subject, m, label="human_recovery")
+                self.emit("access_changed", None, rid, change="enrollment_redeemed", enrollment_id=eid,
+                          subject=subject, approved_by=e["approved_by"], credential_id=rec["id"])
+                self.store.finish_transaction()
+            except BaseException:
+                self.store.recover_transaction()
+                raise
+        return {"credential": {"id": rec["id"], "token": token, "principal_type": "human"}}
 
     def credential_revoke(self, p: Principal | None, cid: str, rid: str, idem: str | None,
                           break_glass: dict | None = None) -> dict:

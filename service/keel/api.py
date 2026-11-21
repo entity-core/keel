@@ -32,8 +32,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         rid = new_id("rq")
         request.state.rid = rid
         length = request.headers.get("content-length")
-        if length and int(length) > service.settings.max_body_bytes:
-            return envelope(413, "too_large", "request_body_too_large", rid)
+        if length:
+            try:
+                declared = int(length)
+                if declared < 0:
+                    raise ValueError()
+            except ValueError:
+                return envelope(400, "invalid_request", "malformed_content_length", rid)
+            if declared > service.settings.max_body_bytes:
+                return envelope(413, "too_large", "request_body_too_large", rid)
+        chunks, total = [], 0
+        async for chunk in request.stream():
+            total += len(chunk)
+            if total > service.settings.max_body_bytes:
+                return envelope(413, "too_large", "request_body_too_large", rid)
+            chunks.append(chunk)
+        request._body = b"".join(chunks)
         response = await call_next(request)
         response.headers["X-Request-Id"] = rid
         return response
@@ -164,6 +178,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return write(request, p, "POST /v1/credentials", idempotency_key, body,
                      lambda: service.credential_issue(p, body, rid, idempotency_key), redact)
 
+    @app.post("/v1/enrollments")
+    def enrollment_start(request: Request, p: Principal = Depends(principal),
+                         idempotency_key: str | None = Header(default=None)):
+        return write(request, p, "POST /v1/enrollments", idempotency_key, {},
+                     lambda: service.enrollment_start(p, request.state.rid),
+                     lambda r: dict(r, enrollment_code=None))
+
+    @app.post("/v1/enrollments/{eid}/approve")
+    def enrollment_approve(eid: str, request: Request, p: Principal = Depends(principal),
+                           idempotency_key: str | None = Header(default=None)):
+        return write(request, p, f"POST /v1/enrollments/{eid}/approve", idempotency_key, {},
+                     lambda: service.enrollment_approve(p, eid, request.state.rid))
+
+    @app.post("/v1/enrollments/{eid}/redeem")
+    def enrollment_redeem(eid: str, request: Request, body: dict[str, Any] = Body(...)):
+        # Apply the same bounded ingress budget even without an ordinary bearer credential.
+        service.limit_enrollment_attempts()
+        return service.enrollment_redeem(eid, body.get("enrollment_code"), body.get("subject"), request.state.rid)
+
     @app.delete("/v1/credentials/{credential_id}")
     def credential_revoke(request: Request, credential_id: str, p: Principal = Depends(principal),
                           idempotency_key: str | None = Header(default=None)):
@@ -192,4 +225,28 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
         return write(request, p, "POST /v1/intake-packages", idempotency_key, body, run)
 
+    # Publish the enforced nested request schema while preserving exact caller bytes for receipts.
+    from fastapi.openapi.utils import get_openapi
+    from .validation import RequestInput, PackageManifest, PackageDocuments, REQUEST_SCHEMAS
+    def typed_openapi():
+        if app.openapi_schema is None:
+            schema = get_openapi(title=app.title, version=app.version, routes=app.routes)
+            components = schema.setdefault("components", {}).setdefault("schemas", {})
+            request_schema = RequestInput.model_json_schema(ref_template="#/components/schemas/{model}")
+            components.update(request_schema.pop("$defs", {}))
+            components["RequestInput"] = request_schema
+            for model in REQUEST_SCHEMAS.values():
+                model_schema = model.model_json_schema(ref_template="#/components/schemas/{model}")
+                components.update(model_schema.pop("$defs", {}))
+                components[model.__name__] = model_schema
+            components["PackageManifest"] = PackageManifest.model_json_schema()
+            components["PackageDocuments"] = PackageDocuments.model_json_schema()
+            for path, methods in schema["paths"].items():
+                for method, operation in methods.items():
+                    if "requestBody" in operation and not path.endswith("/redeem"):
+                        model = REQUEST_SCHEMAS.get(method.upper() + " " + path, RequestInput)
+                        operation["requestBody"]["content"]["application/json"]["schema"] = {"$ref": "#/components/schemas/" + model.__name__}
+            app.openapi_schema = schema
+        return app.openapi_schema
+    app.openapi = typed_openapi
     return app

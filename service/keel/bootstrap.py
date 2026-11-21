@@ -5,8 +5,8 @@ from __future__ import annotations
 import yaml
 
 from .model import DECISION_RIGHT_KINDS, GRANT_OPERATIONS, SystemModel
-from .service import API_VERSIONS, EXPORT_FORMAT_VERSION, KEEL_VERSION, Service
-from .util import KeelError, new_id, ref, sha256_hex, utc_now
+from .service import scan_for_secrets, API_VERSIONS, EXPORT_FORMAT_VERSION, KEEL_VERSION, Service
+from .util import safe_yaml, to_utc, KeelError, new_id, ref, sha256_hex, utc_now
 
 
 def _dump(value) -> bytes:
@@ -75,9 +75,17 @@ def bootstrap(service: Service, source: bytes) -> dict:
     store = service.store
     if service.bootstrapped() or store.repo_exists():
         raise KeelError(409, "already_bootstrapped", "bootstrap_is_disabled")
-    fd = yaml.safe_load(source) or {}
+    fd = safe_yaml(source)
+    if scan_for_secrets(source):
+        raise KeelError(422, "refused_by_policy", "credential_material")
     validate(fd)
     with store.write_lock():
+        if service.bootstrapped() or store.repo_exists() or (store.secrets / "bootstrap.started.json").exists():
+            raise KeelError(409, "already_bootstrapped", "bootstrap_is_disabled")
+        timestamp = fd["founding_decision"].get("decided_at")
+        if timestamp:
+            to_utc(str(timestamp))
+        store.secret_save("bootstrap.started.json", {"time": utc_now(), "source_sha256": sha256_hex(source)})
         entity_id = new_id("ent")
         files: dict[str, bytes] = {
             "system/keel.yaml": _dump({"keel": {
@@ -144,5 +152,8 @@ def bootstrap(service: Service, source: bytes) -> dict:
                          change="credential_issued", principal=a["id"], cause_event_id=ev["event_id"])
             tokens[a["id"]] = {"credential_id": rec["id"], "token": token}
         (store.secrets / "bootstrap.done").write_text(f"{utc_now()} {head}\n")
+        from .checks import check_grounding
+        outcome = check_grounding(service, record=False)
+        service.set_health("retrieval", outcome["passed"], outcome["failed"])
     return {"entity_id": entity_id, "commit": head, "founding_event_id": ev["event_id"], "tokens": tokens,
             "grants": [g["id"] for g in grants]}

@@ -20,8 +20,8 @@ RA's guarantees, plus what is deferred. Section numbers refer to the RA.
    This happens on the next request, before any authorization decision.
 4. **Signing.** If `KEEL_SIGNING_KEY` is set (an SSH key), commits are signed (`gpg.format=ssh`) and
    verified against `secrets/allowed_signers`; a commit is foreign unless it is both in the own-commit list and
-   has a good signature (`%G? = G`). Without a key the service runs unsigned, emits an `UnsignedWarning` at
-   start-up, reports `signing: disabled_unsigned` in `/v1/status`, and falls back to the own-commit list.
+   has a good signature (`%G? = G`). Without a key production startup fails. Explicit `KEEL_DEVELOPMENT=1` permits unsigned
+   synthetic development, reports `signing: disabled_unsigned`, and uses an authenticated local ledger.
 5. **Hash chains.** Each JSONL line is the RFC 8785 form of a record carrying `prev_hash` = SHA-256 of the
    previous line's bytes. The chain runs **across** day files (the first line of a day links to the previous
    day's last line), so deleting a whole day is also detected. Events are filed by `recorded_time`, audit
@@ -69,7 +69,7 @@ RA's guarantees, plus what is deferred. Section numbers refer to the RA.
     Mapping: `accept` → accept right over the target's collection (or decision type); `grants` and
     `credentials` → `grant_issue`; `exports` → `export` over each scoped collection, and a full export or
     any export with audit records also needs `audit`; System-zone changes → `system` (grant files →
-    `grant_issue`). Collection `editing_authority` is recorded but not separately enforced in v0.
+    `grant_issue`). Collection `editing_authority` is enforced for drafting and acceptance; external sources remain reference-only.
 18. **"A grant never exceeds the issuer's rights"** is checked as: one usable grant of the issuer must cover the
     new grant's data classes, operations, `max_sensitivity` and expiry. A union across several issuer grants
     is not used, because it could create combinations the issuer never held.
@@ -122,16 +122,15 @@ RA's guarantees, plus what is deferred. Section numbers refer to the RA.
     `deferred` proposals stay acceptable; accepted, rejected and conflicted ones are closed.
 30. **`propose`** takes exactly one of `target_ref` (an item, or `keel://system/<id>` with `content`) or
     `decision` (`decision_type` required, plus `collection` for visibility). `keel.yaml` and the founding
-    decision are not proposable. System proposals are visible to their author and to humans holding `system`
-    or `grant_issue`.
+    decision are not proposable. System proposals require active scoped read grants; authorized human governance diagnostics
+    also require active read authority.
 31. **Client events.** `/v1/events` accepts only `client_event_types` from `classification.yaml`, never a
     governance or service-emitted type even if listed there; a `collection` is required (it governs
     visibility and the `record_event` grant). The client payload is stored verbatim as `payload` inside the
     envelope; `source_original_time` is kept as asserted, `event_time`/`recorded_time` are UTC.
 32. **Retrieve** ranks with Okapi BM25 over accepted knowledge objects and the text of visible originals
     (text media types), after the candidate set is fixed by the caller's grants and optional
-    `max_sensitivity`. `purpose` is required. Originals are `origin: external_untrusted` unless their source
-    declares `trust: internal`; knowledge is `internal`. Results name open revision proposals
+    `max_sensitivity`. `purpose` is required. Originals are `origin: external_untrusted` for all client uploads, regardless of an asserted `source.trust`; knowledge is `internal`. Results name open revision proposals
     (`open_proposals`) for an object, so the accepted revision is labelled as having a pending change. The
     answer's `sensitivity` is the most restrictive of the results. Nothing about withheld items is returned.
 33. **Context receipts** (audit `context_receipt`) are written for `retrieve`, `GET /v1/items/{ref}`,
@@ -188,13 +187,62 @@ RA's guarantees, plus what is deferred. Section numbers refer to the RA.
 
 ## Deferred (not in v0)
 
-- Published JSON Schemas per endpoint (FastAPI serves `/openapi.json`, but bodies are untyped objects).
 - Short-lived tokens from device credentials, scheduled rotation, mutual TLS, hardware-bound human keys.
 - Standing rules (the minimum Keel has none), withheld-item lists, item-level `authority` blocks.
-- Authority transfer endpoint flow (§7.4) beyond `propose`/`accept` on System targets; `external_referenced`
-  collections are declarable but not specially handled.
+- A dedicated authority-transfer endpoint; the validated `collections` proposal/acceptance flow implements
+  version-bound transfer decisions and transition events.
 - Agent-side grounding and client-conformance checks (they run in consumer environments); scheduled runs.
 - Operating-rules cache for offline consumers (§9.3); backup automation and restore reports (§9.1).
 - Full five-stage intake validation; connector reauthorization beyond listing; erasure workflows.
 - Channels, meetings beyond transcript ingest (§10–11); History view; enrichment; external processors.
-- Retention enforcement on the audit stream.
+- Destructive audit-stream retention cleanup; export already enforces configured retention.
+
+
+## Review fixes
+
+2026-11-22. This section supersedes the original v0 behavior descriptions above where they differ.
+All review regressions are in `tests/test_review_fixes.py`. The following are implementation choices
+under RA v1.0, not changes to the reference architecture.
+
+| Finding | Change and restrictive decision | Regression test(s), `test_review_` prefix |
+| --- | --- | --- |
+| 1 | Human credentials go only to their subject. Self-rotation revokes prior credentials without requiring grant-issuing rights. Subject-authenticated enrollment retains a private one-time code; a distinct current governance member approves, then only the code-holding subject redeems. Lost-all-credentials enrollment requires audited host identity verification; ordinary recovery never returns a token/code to the approver. Host token break-glass remains a separate audited operation. | `01_human_credentials_subject_rotation_and_recovery`, `01_host_enrollment_and_break_glass_are_audited` |
+| 2 | Scoped exports select readable items/proposals at their sensitivity. Full history requires read coverage of every historical collection at the highest classification and System authority, plus export/audit rights. Mixed events omit payloads and unrelated refs; receipts/reports include only authorized projections. Counts describe exported material only. | `02_export_grants_sensitivity_and_mixed_records` |
+| 3 | Every service log record is authenticated, including the current tail. Production uses SSH signatures; explicit development uses a private HMAC key. Authenticated persistent checkpoints bind exact head and length. Status derivation verifies all records, replay uniqueness and checkpoints before using acceptance. Signature caches key on the exact authenticated bytes, never mutable file timestamps. | `03_authenticated_status_survives_restart`, `03_signed_mode_rejects_unsigned_acceptance` |
+| 4 | Production signing is mandatory. Anchoring checks existing chains, signatures and authenticated tails before signing. Current-day prefix checkpoints are immutable; completed-day `.final.json` checkpoints are immutable and exact. Missing completed-day anchors fail storage checks; only verified catch-up anchoring can create them. A daily anchor command aborts before the scheduled check sequence can launder a rewrite. | `04_production_signing_is_required`, `04_signed_anchor_cannot_be_laundered`, `04_missing_completed_day_anchor_fails` |
+| 5 | HTTP reads count actual streamed bytes before parsing and reject malformed length headers. ZIPs cap compressed bytes (25 MiB), entries (1,000), each expanded entry (10 MiB), aggregate expanded bytes (50 MiB), and ratio (100:1), with capped reads. Special, duplicate and ambiguous names are refused. | `05_stream_limits_and_malformed_length`, `05_zip_bombs_and_ambiguous_entries` |
+| 6 | Shared scanning covers request metadata, YAML-derived fields, Git writes, events, audit, credential labels, package metadata/reports and filenames. Ingest item secrets use removable quarantine; other secret-bearing fields are refused. Secret-shaped idempotency keys are recorded only as digests. Generated bearer tokens/enrollment codes remain outside permanent records and replay caches. | `06_secret_policy_all_persisted_surfaces`, `06_idempotency_secret_is_only_a_digest`, `06_package_metadata_cannot_persist_secrets` |
+| 7 | Bootstrap rechecks its once-only guard inside the cross-process lock. A fsynced provisioning reservation precedes the first effect; interrupted bootstrap requires explicit host recovery and never reopens automatically. | `07_bootstrap_once_across_processes`, `07_interrupted_bootstrap_stays_closed` |
+| 8 | Direct grants and proposed grants require governance membership in multi-member governance; beneficiary/owned-agent self-approval remains refused. Self decision-right changes compare effective holders/collections/decision scopes, including future wildcard coverage, allowing narrowing but refusing expansion. | `08_same_count_self_right_scope_expansion`, `08_non_governance_member_cannot_issue_founder_grant` |
+| 9 | System proposals require active scoped propose/read authority. Intake requires ingest/propose grants before staging and per-collection grants before quarantine/guarded/definition effects. Agent inactivation suspends grants in the same commit and blocks credentials immediately. | `09_revoked_grants_close_system_proposal_and_intake`, `09_inactive_agent_token_fails_next_request` |
+| 10 | Retrieval attaches pending proposal references only after applying proposal visibility at the proposed sensitivity. | `10_hidden_revision_reference_not_in_retrieval` |
+| 11 | Item refs use opaque prefix/id grammar, without separators, percent escapes or dot components. System logical refs have a separate grammar; storage validates content hashes and path containment before opening. | `11_traversal_is_rejected_before_storage_read` |
+| 12 | Strict Pydantic endpoint/package schemas are enforced and published in OpenAPI. Bounded YAML rejects aliases, excess depth/tokens, malformed syntax and nonmapping documents. Nested metadata/lists/scopes and timestamps are checked; nonfinite/unsupported canonical JSON becomes a generic 400. | `12_malformed_nested_input_is_controlled`, `12_nonfinite_json_and_nonmapping_manifest`, `12_openapi_publishes_enforced_nested_schemas`, `12_service_generated_yaml_has_no_aliases` |
+| 13 | Validation precedes effects. Contract operations use a fsynced undo snapshot/journal binding caller/endpoint/key/body digest. A committed marker follows fsynced effects and idempotency result; interrupted/uncommitted work is restored under the common lock before further access. Deliberate durable conflicts/quarantine outcomes are cached; ordinary failures roll back and retain a stable error receipt. | `13_invalid_timestamp_leaves_no_originals_on_retry`, `13_process_crash_recovers_same_operation`, `13_intake_later_invalid_item_leaves_no_partial_stage` |
+| 14 | Export logs use dated, authenticated projection chains consumed by ChainLog. Projections preserve source-record digests and sign transformation evidence; the manifest is authenticated. Restore verifies before copying, reauthenticates into the new instance, restores protected proposals, minimal editing/provenance identities and applicable grounding definitions without transferring scoped grants or decision rights, and compares original status as well as semantic knowledge/proposals/logs. | `14_scoped_restore_preserves_status_proposals_and_grounding`, `14_restore_rejects_unlisted_repository_files` |
+| 15 | Export context receipts bind actual grant IDs, every file hash and the manifest hash, including repository history, projections and reports, with transformation labels. Both full/scoped audit exports apply configured retention without deleting source logs. | `15_export_manifest_hashes_grants_and_retention` |
+| 16 | Editing requires the declared actor/role (an agent may draft for an authorized owner); human acceptance independently checks editing authority. Externally authoritative collections require version-bound source references for original/adoption records but refuse local editable Knowledge copies. Source changes require a distinct governance member's version-bound transfer decision and emit `authority_transferred`. | `16_external_authority_and_editor_enforcement` |
+| 17 | All client uploads are `external_untrusted`; asserted source trust is preserved as an assertion. No approved trusted-connector issuance exists in v0, so clients cannot manufacture it. | `17_client_cannot_assert_internal_origin` |
+| 18 | A central health gate covers retrieval, item get/list and proposal listing. Failed, missing and 26-hour-stale health blocks agent context. Authorized humans with System/audit rights retain diagnostic access under normal read grants. Ingest and restore run grounding checks; unconfigured production grounding stays unknown/blocked, while explicit development permits synthetic first use. | `18_grounding_gate_all_context_routes` |
+| 19 | A bounded preauthentication window limits all authentication attempts, with credential-specific limits retained. Refusals produce aggregate incidents at most once per five-minute window; failure memory is bounded and individual failures cannot grow the audit stream. Enrollment redemption shares ingress budgeting. | `19_unauthenticated_requests_have_bounded_writes` |
+| 20 | Recipient constraints narrow by explicit subset; an empty recipient list cannot widen a constrained issuer. Retention labels have no assumed ordering: a constrained issuer may delegate only the same label. The same checker handles issuance and reactivation. | `20_delegation_recipient_retention_cannot_widen` |
+| 21 | A branch/tag-tip fingerprint triggers verification of all reachable commits before serving trusted state, even when main is unchanged. New foreign commits produce an immediate incident; authorization remains pinned to the trusted head. | `21_foreign_tag_incident_on_next_request` |
+| 22 | MCP requires HTTPS with CA verification. Only explicit development permits loopback HTTP. Token files must be regular, nonsymlink files owned by the effective UID with no group/world access, checked on the opened descriptor. | `22_mcp_requires_tls_and_private_owned_token_file` |
+| 23 | Runtime/test transitive versions and artifact hashes are locked from the installed environment and cached package metadata; direct pins remain intact. Release build tooling is pinned separately. Installation uses binary/hash enforcement, then no dependency resolution or build isolation for the local project. | `23_dependency_and_build_locks_cover_installed_closure` |
+| Medium: storage root | Startup requires effective-UID ownership, no symlink and mode 0700 on an existing root. Store directories reject other ownership and group/world write permissions. New roots are private; restrictive secrets custody remains explicit. OS account isolation still requires the dedicated deployment service account. | `root_ownership_and_mode_checked_at_startup` |
+| Medium: CLI checks | Storage, grounding and export checks hold the shared process/file lock over their complete snapshot/check sequence. This deliberately favors a coherent v0 snapshot over concurrent writes during a short check; no unlocked mutable comparisons remain. | `cli_checks_hold_common_writer_lock` |
+
+The undo journal temporarily duplicates the mutable store under the same private root. This is a conservative
+files-only v0 transaction design: it trades disk space and write latency for recoverable effects without
+introducing a database. Reads/authentication recover journals under the same lock. Quarantine is removable,
+never part of Git or exported intake staging. Ordinary failure receipts are retained until the caller uses
+a new idempotency key; granting new authority does not silently change an old operation's result.
+
+Current-day checkpoints authenticate prefixes while the signed/private tail checkpoint authenticates all
+new appends. Completed-day final anchors must cover the entire immutable day. Existing unauthenticated v0
+records require an explicit migration and are never blessed by startup, status rebuild or scheduled anchoring.
+Scoped provenance consists of a source-record digest plus the exporting service's authenticated projection
+and manifest; it does not claim filtered original signatures form an unchanged source chain.
+
+Live impact: none. No remote, production deployment, credential activation or repository Git write is
+part of this fix package. Tests create isolated synthetic repositories in pytest temporary storage.

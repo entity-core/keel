@@ -28,7 +28,7 @@ def _tools(server) -> list[str]:
 
 
 def test_only_non_governance_tools(tmp_path):
-    server = build_server(KeelClient("http://127.0.0.1:9", str(tmp_path / "token")))
+    server = build_server(KeelClient("http://127.0.0.1:9", str(tmp_path / "token"), development=True))
     assert _tools(server) == sorted(TOOLS)
     for name in _tools(server):
         assert not any(word in name for word in ("accept", "grant", "credential", "export"))
@@ -37,7 +37,8 @@ def test_only_non_governance_tools(tmp_path):
 def test_unreachable_keel_is_explicit(tmp_path):
     token = tmp_path / "token"
     token.write_text("keel_x")
-    server = build_server(KeelClient("http://127.0.0.1:9", str(token)))
+    token.chmod(0o600)
+    server = build_server(KeelClient("http://127.0.0.1:9", str(token), development=True))
     with pytest.raises(ToolError, match="keel_unavailable"):
         asyncio.run(server.call_tool("keel_retrieve", {"question": "q", "purpose": "p"}))
 
@@ -45,7 +46,8 @@ def test_unreachable_keel_is_explicit(tmp_path):
 def test_tools_call_the_contract_and_report_blocked(keel, tmp_path):
     token = tmp_path / "token"
     token.write_text(keel.agent)
-    client = KeelClient("http://testserver", str(token), transport=ASGIBridge(keel.client))
+    token.chmod(0o600)
+    client = KeelClient("http://127.0.0.1", str(token), transport=ASGIBridge(keel.client), development=True)
     server = build_server(client)
     who = client.call("GET", "/v1/whoami")
     assert who["principal_type"] == "agent_runtime"

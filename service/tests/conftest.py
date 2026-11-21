@@ -24,7 +24,7 @@ class Keel:
 
     def __init__(self, root: Path, founding: bytes):
         warnings.simplefilter("ignore", UnsignedWarning)
-        self.settings = Settings(root=root)
+        self.settings = Settings(root=root, development=True)
         self.result = bootstrap(Service(self.settings), founding)
         self.app = create_app(self.settings)
         self.service: Service = self.app.state.service
@@ -86,6 +86,11 @@ class Keel:
         return self.post("/v1/accept", acceptor or self.b, {"target_ref": pr_ref,
                                                             "target_revision": pr["proposed_revision"],
                                                             "outcome": "accepted"})
+
+
+@pytest.fixture(autouse=True)
+def development_env(monkeypatch):
+    monkeypatch.setenv("KEEL_DEVELOPMENT", "1")
 
 
 @pytest.fixture

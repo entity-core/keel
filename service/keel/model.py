@@ -7,7 +7,8 @@ from datetime import datetime, timezone
 
 import yaml
 
-from .util import parse_time, split_frontmatter
+from .util import parse_time, split_frontmatter, safe_yaml, KeelError
+import re
 
 # Paths of single-file System-zone definitions, by logical id (keel://system/<id>).
 SYSTEM_FILES = {
@@ -40,7 +41,7 @@ def system_path(sys_id: str) -> str | None:
     if sys_id in TEXT_FILES:
         return TEXT_FILES[sys_id]
     kind, _, ident = sys_id.partition("/")
-    if kind in SYSTEM_DIRS and ident and "/" not in ident:
+    if kind in SYSTEM_DIRS and re.fullmatch(r"[A-Za-z0-9_-]+", ident):
         return f"{SYSTEM_DIRS[kind]}/{ident}.yaml"
     return None
 
@@ -75,10 +76,13 @@ class Grant:
 class SystemModel:
     def __init__(self, files: dict[str, bytes]):
         self.files = files
+        for path, data in files.items():
+            if path.startswith("system/") and path.endswith(".yaml"):
+                validate_definition(safe_yaml(data))
 
         def y(path: str) -> dict:
             data = files.get(path)
-            return (yaml.safe_load(data) or {}) if data else {}
+            return (safe_yaml(data) or {}) if data else {}
 
         self.keel = y(SYSTEM_FILES["keel"]).get("keel", {})
         self.roles = {r["id"]: r for r in y(SYSTEM_FILES["roles"]).get("roles", [])}
@@ -98,13 +102,13 @@ class SystemModel:
         self.grants: dict[str, Grant] = {}
         for path, data in files.items():
             if path.startswith("system/actors/"):
-                a = yaml.safe_load(data)
+                a = safe_yaml(data)
                 self.actors[a["id"]] = a
             elif path.startswith("system/agents/"):
-                a = yaml.safe_load(data)
+                a = safe_yaml(data)
                 self.agents[a["id"]] = a
             elif path.startswith("system/grants/"):
-                g = yaml.safe_load(data)
+                g = safe_yaml(data)
                 self.grants[g["id"]] = grant_from_dict(g)
 
     # ---- sensitivity
@@ -171,3 +175,35 @@ def grant_from_dict(g: dict) -> Grant:
         expires_at=str(g["expires_at"]) if g.get("expires_at") else None, state=g.get("state", "active"),
         output_recipients=list(g.get("output_recipients", [])), retention=g.get("retention"), raw=g,
     )
+
+
+def validate_definition(doc):
+    list_objects = {"roles", "decision_rights", "collections", "data_classes", "questions", "processors", "circles"}
+    for k, value in doc.items():
+        if k in list_objects and not isinstance(value, list):
+            raise KeelError(400, "invalid_request", "definition_list_required")
+        if k in list_objects and any(not isinstance(row, dict) for row in value):
+            # Agent definitions use string lists of processors/data classes/roles instead.
+            if "id" not in doc or k not in ("processors", "data_classes", "roles") or any(not isinstance(row, str) for row in value):
+                raise KeelError(400, "invalid_request", "definition_record_required")
+        if isinstance(value, list):
+            for row in value:
+                if isinstance(row, dict):
+                    for field in ("holders", "editing_authority", "roles", "members", "expected_refs"):
+                        if field in row and (not isinstance(row[field], list) or any(not isinstance(x, str) for x in row[field])):
+                            raise KeelError(400, "invalid_request", "definition_string_list_required")
+                    scope = row.get("scope", {})
+                    if not isinstance(scope, dict):
+                        raise KeelError(400, "invalid_request", "definition_scope_required")
+                    for scope_value in scope.values():
+                        if scope_value != "*" and (not isinstance(scope_value, list) or any(not isinstance(x, str) for x in scope_value)):
+                            raise KeelError(400, "invalid_request", "definition_scope_list_required")
+    if "principal_type" in doc and doc["principal_type"] != "human":
+        raise KeelError(422, "refused_by_policy", "actors_must_be_human")
+    if "actor" in doc:
+        for field in ("data_classes", "operations", "output_recipients"):
+            value = doc.get(field, [])
+            if not isinstance(value, list) or any(not isinstance(x, str) for x in value):
+                raise KeelError(400, "invalid_request", "grant_string_list_required")
+        if doc.get("state", "active") not in ("active", "suspended", "revoked"):
+            raise KeelError(400, "invalid_request", "invalid_grant_state")

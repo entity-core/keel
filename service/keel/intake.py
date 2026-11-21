@@ -12,36 +12,74 @@ import io
 import json
 import re
 import zipfile
+import stat
 
 import yaml
 
 from .service import Principal, Service, scan_for_secrets
-from .util import KeelError, canonical_json, sha256_hex, utc_now
+from .util import KeelError, canonical_json, sha256_hex, utc_now, safe_yaml, to_utc
 
 REQUIRED = ("manifest.yaml", "checksums.sha256", "provenance.yaml", "ownership.yaml", "mapping.yaml", "loss-report.md")
 _SAFE_PKG_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.\-]{0,63}$")
 
 
 def _container(data: bytes) -> tuple[dict[str, bytes], dict]:
+    if len(data) > 25 * 1024 * 1024:
+        raise KeelError(413, "package_too_large")
     try:
         zf = zipfile.ZipFile(io.BytesIO(data))
     except zipfile.BadZipFile as exc:
         raise KeelError(400, "invalid_package", "container_not_zip") from exc
     files: dict[str, bytes] = {}
-    for info in zf.infolist():
+    infos = zf.infolist()
+    if len(infos) > 1000 or sum(i.file_size for i in infos) > 50 * 1024 * 1024:
+        raise KeelError(413, "package_expansion_limit")
+    total = 0
+    seen = set()
+    for info in infos:
         name = info.filename
+        mode = info.external_attr >> 16
+        normalized = name.rstrip("/")
+        if (stat.S_IFMT(mode) not in (0, stat.S_IFREG, stat.S_IFDIR) or normalized.casefold() in seen or
+            info.orig_filename != name):
+            raise KeelError(400, "invalid_package", "special_or_duplicate_entry")
+        if info.file_size > 10 * 1024 * 1024 or info.file_size > max(1, info.compress_size) * 100:
+            raise KeelError(413, "package_expansion_limit")
+        seen.add(normalized.casefold())
+        if name.startswith("/") or ".." in normalized.split("/") or "\\" in name or any(p in ("", ".") for p in normalized.split("/")):
+            raise KeelError(400, "invalid_package", "unsafe_path_in_container")
         if info.is_dir():
             continue
-        if name.startswith("/") or ".." in name.split("/") or "\\" in name:
-            raise KeelError(400, "invalid_package", "unsafe_path_in_container")
-        files[name] = zf.read(info)
+        try:
+            with zf.open(info) as stream:
+                content = stream.read(10 * 1024 * 1024 + 1)
+            total += len(content)
+            if len(content) > 10 * 1024 * 1024 or total > 50 * 1024 * 1024:
+                raise KeelError(413, "package_expansion_limit")
+            files[name] = content
+        except (zipfile.BadZipFile, RuntimeError, OSError) as exc:
+            raise KeelError(400, "invalid_package", "invalid_zip_member") from exc
     missing = [r for r in REQUIRED if r not in files]
     if missing:
         raise KeelError(400, "invalid_package", "required_files_missing", missing=missing)
     try:
-        manifest = yaml.safe_load(files["manifest.yaml"]) or {}
+        manifest = safe_yaml(files["manifest.yaml"]) or {}
     except yaml.YAMLError as exc:
         raise KeelError(400, "invalid_package", "manifest_not_yaml") from exc
+    from .validation import PackageManifest
+    from pydantic import ValidationError
+    try:
+        PackageManifest.model_validate(manifest)
+    except ValidationError as exc:
+        raise KeelError(400, "invalid_package", "malformed_manifest") from exc
+    if not isinstance(manifest.get("prepared_by"), str):
+        raise KeelError(400, "invalid_package", "prepared_by_required")
+    for key in ("connectors", "exclusions"):
+        values = manifest.get(key, [])
+        if not isinstance(values, list) or any(not isinstance(v, str) for v in values):
+            raise KeelError(400, "invalid_package", "manifest_string_list_required")
+    if manifest.get("package_id") == "quarantine":
+        raise KeelError(400, "invalid_package", "reserved_package_id")
     if manifest.get("format_version") != 1:
         raise KeelError(422, "refused_by_policy", "unsupported_package_format_version")
     if not _SAFE_PKG_ID.match(str(manifest.get("package_id", ""))) or not manifest.get("prepared_by"):
@@ -58,17 +96,55 @@ def import_package(service: Service, p: Principal, body: dict, rid: str, idem: s
     except Exception as exc:
         raise KeelError(400, "invalid_request", "bad_base64") from exc
     files, manifest = _container(data)
+    # Metadata and filenames reach permanent reports; scan all non-item input surfaces.
+    for name, content in files.items():
+        if scan_for_secrets(name.encode()) or (not name.startswith("items/") and scan_for_secrets(content)):
+            raise KeelError(422, "refused_by_policy", "credential_material")
     pkg = str(manifest["package_id"])
     stage = service.store.intake / pkg
     m = service.model()
+    if not service.grants_for(m, p, "ingest") or not service.grants_for(m, p, "propose"):
+        raise KeelError(403, "outside_grant", "intake_grant_required")
     sums = {}
     for line in files["checksums.sha256"].decode().splitlines():
         if line.strip():
             sha, _, path = line.strip().partition("  ")
             sums[path.strip()] = sha.lower()
-    ownership = yaml.safe_load(files["ownership.yaml"]) or {}
-    mapping = yaml.safe_load(files["mapping.yaml"]) or {}
-    provenance = yaml.safe_load(files["provenance.yaml"]) or {}
+    ownership = safe_yaml(files["ownership.yaml"]) or {}
+    mapping = safe_yaml(files["mapping.yaml"]) or {}
+    provenance = safe_yaml(files["provenance.yaml"]) or {}
+    from .validation import PackageDocuments
+    from pydantic import ValidationError
+    for document in (ownership, mapping, provenance):
+        try:
+            PackageDocuments.model_validate(document)
+        except ValidationError as exc:
+            raise KeelError(400, "invalid_package", "malformed_package_document") from exc
+        for key in ("default", "items", "collections", "exceptions"):
+            if key in document and not isinstance(document[key], dict):
+                raise KeelError(400, "invalid_package", "mapping_required")
+            if key in document:
+                for value in document[key].values():
+                    if key != "default" and not isinstance(value, dict):
+                        raise KeelError(400, "invalid_package", "nested_mapping_required")
+    for path in (f for f in files if f.startswith("items/")):
+        spec = dict(mapping.get("default", {}), **(mapping.get("items", {}).get(path) or {}))
+        for key in ("collection", "sensitivity", "media_type"):
+            if spec.get(key) is not None and not isinstance(spec[key], str):
+                raise KeelError(400, "invalid_package", "mapping_string_required")
+        collection = spec.get("collection")
+        if collection in m.collections:
+            sensitivity = spec.get("sensitivity") or m.collections[collection].get("default_sensitivity", "internal")
+            service.require_grant(m, p, "ingest", collection, sensitivity, rid)
+            prov = (provenance.get("items") or {}).get(path) or (provenance.get("collections") or {}).get(collection, {})
+            if not isinstance(prov, dict):
+                raise KeelError(400, "invalid_package", "provenance_mapping_required")
+            for owner_doc in ((ownership.get("exceptions") or {}).get(path, {}),
+                              (ownership.get("collections") or {}).get(collection, {})):
+                if owner_doc.get("ownership_basis") is not None and not isinstance(owner_doc["ownership_basis"], str):
+                    raise KeelError(400, "invalid_package", "ownership_basis_string_required")
+            if prov.get("created"):
+                to_utc(str(prov["created"]))
     report = {"package_id": pkg, "prepared_by": manifest.get("prepared_by"), "scope": manifest.get("scope"),
               "exclusions": manifest.get("exclusions", []), "imported": [], "quarantined": [], "rejected": [],
               "unresolved": [], "definitions_inactive": [], "conflicts": [], "connectors_needing_reauthorization":
@@ -144,7 +220,7 @@ def import_package(service: Service, p: Principal, body: dict, rid: str, idem: s
 
 def _definition_proposal(service: Service, p: Principal, rid: str, pkg: str, path: str, content: bytes) -> dict:
     try:
-        definition = yaml.safe_load(content) or {}
+        definition = safe_yaml(content) or {}
         agent_id = definition["id"]
     except Exception:
         return {"path": path, "proposal_ref": None, "reason": "unreadable_definition"}

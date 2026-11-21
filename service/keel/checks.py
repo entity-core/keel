@@ -8,13 +8,22 @@ retrieval unhealthy, so agent runtimes receive `keel_blocked`.
 from __future__ import annotations
 
 import tempfile
+from functools import wraps
 import uuid
 from pathlib import Path
 from typing import Any
 
 from .exports import build_export, compare, reconstruct
 from .service import Service
-from .util import canonical_json, sha256_hex
+from .util import KeelError, canonical_json, sha256_hex
+
+
+def consistent_check(fn):
+    @wraps(fn)
+    def run(service, *args, **kwargs):
+        with service.store.write_lock():
+            return fn(service, *args, **kwargs)
+    return run
 
 
 def grounding_answers(service: Service, limit: int = 10) -> dict[str, list[str]]:
@@ -28,6 +37,7 @@ def grounding_answers(service: Service, limit: int = 10) -> dict[str, list[str]]
     return out
 
 
+@consistent_check
 def check_grounding(service: Service, record: bool = True) -> dict:
     m = service.model()
     answers = grounding_answers(service)
@@ -38,8 +48,8 @@ def check_grounding(service: Service, record: bool = True) -> dict:
         passed = bool(expected) and all(e in got for e in expected)
         results.append({"id": q["id"], "passed": passed, "expected_refs": expected, "returned_refs": got})
     # No questions yet (expected refs exist only after content is loaded): "not configured", reported as
-    # unknown health rather than a pass, and not blocking.
-    ok = all(r["passed"] for r in results) if results else None
+    # unknown/blocked production health; explicit development permits synthetic first use.
+    ok = all(r["passed"] for r in results) if results else (True if service.settings.development else None)
     outcome = {"check": "grounding", "passed": ok, "questions": len(results),
                "failed": [r["id"] for r in results if not r["passed"]],
                "detail": results if results else "no grounding questions defined in system/checks/grounding.yaml"}
@@ -51,22 +61,28 @@ def check_grounding(service: Service, record: bool = True) -> dict:
     return outcome
 
 
-def check_storage(service: Service, record: bool = True) -> dict:
+@consistent_check
+def check_storage(service: Service, record: bool = True, require_completed=True) -> dict:
     st = service.store
     service.guard_repository()
-    problems = {"events": st.events.verify() + st.events.verify_anchors(st.signer),
-                "audit": st.audit.verify() + st.audit.verify_anchors(st.signer),
+    problems = {"events": st.events.verify_authenticated() + st.events.verify_anchors(st.signer, require_completed),
+                "audit": st.audit.verify_authenticated() + st.audit.verify_anchors(st.signer, require_completed),
                 "originals": st.scrub_originals(),
                 "foreign_commits": st.foreign_commits() if st.repo_exists() else []}
     ok = not any(problems.values())
     if record:
         service.set_health("audit", ok, {k: len(v) for k, v in problems.items()})
         if not ok:
-            service.incident("storage_integrity_failed", None, None, **{k: v[:20] for k, v in problems.items()})
+            # Preserve an integrity result even if the affected log refuses further appends.
+            try:
+                service.incident("storage_integrity_failed", None, None, **{k: v[:20] for k, v in problems.items()})
+            except KeelError:
+                pass
     return {"check": "storage", "passed": ok, "problems": problems,
             "signing": "enabled" if st.signer.enabled else "disabled_unsigned"}
 
 
+@consistent_check
 def check_export(service: Service, scope: list[str] | None = None, record: bool = True) -> dict:
     """Produce an export into a temp dir, reconstruct it in a clean instance, compare (RA §6 'Export')."""
     with tempfile.TemporaryDirectory(prefix="keel-export-check-") as tmp:
@@ -82,9 +98,8 @@ def check_export(service: Service, scope: list[str] | None = None, record: bool 
             got = [r for r in dst.get(qid, []) if r.rsplit("/", 1)[-1] in in_scope]
             if want != got:
                 problems.append(f"grounding answers differ for {qid}")
-        if scope is None:
-            problems += [f"reconstructed events: {p}" for p in clean.store.events.verify()]
-            problems += [f"reconstructed audit: {p}" for p in clean.store.audit.verify()]
+        problems += [f"reconstructed events: {p}" for p in clean.store.events.verify_authenticated()]
+        problems += [f"reconstructed audit: {p}" for p in clean.store.audit.verify_authenticated()]
     ok = not problems
     if record:
         service.set_health("exports", ok, problems[:20])

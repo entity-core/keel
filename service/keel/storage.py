@@ -7,6 +7,9 @@ from __future__ import annotations
 
 import fcntl
 import json
+import hmac
+import shutil
+import re
 import os
 import subprocess
 import tempfile
@@ -18,7 +21,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from .config import Settings
-from .util import canonical_json, sha256_hex
+from .util import canonical_json, sha256_hex, KeelError
 
 GENESIS = "0" * 64
 COMMITTER = ("Keel Service", "keel-service@localhost")
@@ -88,6 +91,7 @@ class ChainLog:
         self.dir = directory
         self.time_field = time_field
         self._head: str | None = None
+        self._verified_auth: dict[str, bool] = {}
 
     def files(self) -> list[Path]:
         return sorted(self.dir.glob("[0-9][0-9][0-9][0-9]/[0-9][0-9]/[0-9][0-9].jsonl"))
@@ -103,20 +107,86 @@ class ChainLog:
                     break
         return self._head
 
-    def append(self, record: dict) -> tuple[Path, bytes]:
+    def append(self, record: dict, *, authenticated=False) -> tuple[Path, bytes]:
         """Append; returns (file, stored line bytes) read back from disk. Caller holds the write lock."""
+        if authenticated and self.verify_authenticated():
+            raise KeelError(503, "keel_blocked", "ledger_integrity_failed")
         when = datetime.fromisoformat(record[self.time_field].replace("Z", "+00:00"))
         path = self.dir / when.strftime("%Y/%m/%d.jsonl")
         path.parent.mkdir(parents=True, exist_ok=True)
         record["prev_hash"] = self.head()
+        if authenticated:
+            record["service_auth"] = self.authenticate_bytes(canonical_json(record))
         line = canonical_json(record)
         with open(path, "ab") as fh:
             fh.write(line + b"\n")
             fh.flush()
             os.fsync(fh.fileno())
         self._head = sha256_hex(line)
+        if authenticated:
+            self.store.secret_save(self.dir.name + "-checkpoint.json", self.checkpoint())
         stored = path.read_bytes().splitlines()[-1]  # readback
         return path, stored
+
+    def authenticate_bytes(self, data):
+        key = bytes.fromhex(self.store.secret_load("ledger-key.json", ""))
+        mac = hmac.new(key, data, "sha256").hexdigest()
+        return {"mac": mac, "signature": self.store.signer.sign(data, "keel-ledger")}
+
+    def valid_auth(self, data, auth):
+        if not isinstance(auth, dict):
+            return False
+        if self.store.signer.enabled:
+            cache_key = sha256_hex(data + canonical_json(auth))
+            if cache_key in self._verified_auth:
+                return self._verified_auth[cache_key]
+            valid = bool(auth.get("signature")) and self.store.signer.verify(data, auth["signature"], "keel-ledger")
+            if valid:
+                if len(self._verified_auth) >= 4096:
+                    self._verified_auth.clear()
+                self._verified_auth[cache_key] = True
+            return valid
+        key = bytes.fromhex(self.store.secret_load("ledger-key.json", ""))
+        return hmac.compare_digest(hmac.new(key, data, "sha256").hexdigest(), auth.get("mac", ""))
+
+    def checkpoint(self):
+        lines = [line for f in self.files() for line in f.read_bytes().splitlines()]
+        payload = {"log": self.dir.name, "lines": len(lines), "head": sha256_hex(lines[-1]) if lines else GENESIS}
+        return dict(payload, service_auth=self.authenticate_bytes(canonical_json(payload)))
+
+    def verify_authenticated(self):
+        problems = self.verify()
+        lines = [line for f in self.files() for line in f.read_bytes().splitlines()]
+        seen = set()
+        for line in lines:
+            try:
+                record = json.loads(line)
+                auth = record.pop("service_auth", None)
+                if not self.valid_auth(canonical_json(record), auth):
+                    problems.append("record authentication invalid")
+                ident = record.get("event_id") or record.get("audit_id")
+                if ident in seen:
+                    problems.append("record replay")
+                seen.add(ident)
+            except (ValueError, TypeError, KeelError):
+                problems.append("invalid authenticated record")
+        try:
+            cp = self.store.secret_load(self.dir.name + "-checkpoint.json", None)
+        except (ValueError, TypeError):
+            cp = None
+            problems.append("invalid checkpoint")
+        if cp is None:
+            if lines:
+                problems.append("checkpoint missing")
+        elif not isinstance(cp, dict):
+            problems.append("invalid checkpoint")
+        else:
+            auth = cp.pop("service_auth", None)
+            if not self.valid_auth(canonical_json(cp), auth):
+                problems.append("checkpoint authentication invalid")
+            if cp.get("lines") != len(lines) or cp.get("head") != (sha256_hex(lines[-1]) if lines else GENESIS):
+                problems.append("authenticated tail mismatch")
+        return problems
 
     def records(self) -> Iterator[dict]:
         for f in self.files():
@@ -135,7 +205,15 @@ class ChainLog:
                     problems.append(f"{f.relative_to(self.dir)}:{n}: not JSON")
                     prev = sha256_hex(line)
                     continue
-                if canonical_json(rec) != line:
+                if not isinstance(rec, dict):
+                    problems.append(f"{f.relative_to(self.dir)}:{n}: not an object")
+                    prev = sha256_hex(line)
+                    continue
+                try:
+                    canonical = canonical_json(rec)
+                except KeelError:
+                    canonical = None
+                if canonical != line:
                     problems.append(f"{f.relative_to(self.dir)}:{n}: not canonical")
                 if rec.get("prev_hash") != prev:
                     problems.append(f"{f.relative_to(self.dir)}:{n}: prev_hash mismatch")
@@ -144,26 +222,52 @@ class ChainLog:
 
     def anchor(self, signer: Signer, day: Path) -> dict:
         """Chain-head signing hook: write <DD>.head.json with the day's last-line hash and a signature."""
+        if self.verify() or self.verify_anchors(signer, require_completed=False) or self.verify_authenticated():
+            raise KeelError(503, "keel_blocked", "anchor_integrity_failed")
+        completed = str(day.relative_to(self.dir)) < datetime.now(timezone.utc).strftime("%Y/%m/%d.jsonl")
+        existing = day.with_suffix(".final.json" if completed else ".head.json")
+        if existing.exists():
+            return json.loads(existing.read_bytes())
         lines = day.read_bytes().splitlines()
         head = sha256_hex(lines[-1]) if lines else GENESIS
         payload = {"file": str(day.relative_to(self.dir)), "lines": len(lines), "head": head}
         doc = dict(payload, signature=signer.sign(canonical_json(payload), "keel-chain-head"))
-        day.with_suffix(".head.json").write_bytes(canonical_json(doc))
+        with existing.open("xb") as fh:
+            fh.write(canonical_json(doc))
+            fh.flush()
+            os.fsync(fh.fileno())
+        fsync_dir(day.parent)
         return doc
 
-    def verify_anchors(self, signer: Signer) -> list[str]:
+    def verify_anchors(self, signer: Signer, require_completed=True) -> list[str]:
         problems = []
-        for anchor in sorted(self.dir.glob("*/*/*.head.json")):
-            doc = json.loads(anchor.read_bytes())
-            day = self.dir / doc["file"]
-            lines = day.read_bytes().splitlines() if day.exists() else []
-            n = doc["lines"]
-            if len(lines) < n or (sha256_hex(lines[n - 1]) if n else GENESIS) != doc["head"]:
-                problems.append(f"{doc['file']}: anchored head does not match")
-            sig = doc.get("signature")
-            payload = {k: doc[k] for k in ("file", "lines", "head")}
-            if sig and not signer.verify(canonical_json(payload), sig, "keel-chain-head"):
-                problems.append(f"{doc['file']}: anchor signature invalid")
+        if require_completed:
+            today = datetime.now(timezone.utc).strftime("%Y/%m/%d.jsonl")
+            for day in self.files():
+                if str(day.relative_to(self.dir)) < today and not day.with_suffix(".final.json").exists():
+                    problems.append("completed day anchor missing")
+        for anchor in sorted(list(self.dir.glob("*/*/*.head.json")) + list(self.dir.glob("*/*/*.final.json"))):
+            try:
+                doc = json.loads(anchor.read_bytes())
+                relative = Path(doc["file"])
+                if relative.is_absolute() or ".." in relative.parts or not re.fullmatch(r"[0-9]{4}/[0-9]{2}/[0-9]{2}\.jsonl", str(relative)):
+                    raise ValueError()
+                day = self.dir / relative
+                lines = day.read_bytes().splitlines() if day.exists() else []
+                n = doc["lines"]
+                if type(n) is not int or n < 0:
+                    raise ValueError()
+                if (len(lines) < n or (sha256_hex(lines[n - 1]) if n else GENESIS) != doc["head"] or
+                    (anchor.name.endswith(".final.json") and len(lines) != n)):
+                    problems.append(f"{doc['file']}: anchored head does not match")
+                sig = doc.get("signature")
+                payload = {k: doc[k] for k in ("file", "lines", "head")}
+                if signer.enabled and not sig:
+                    problems.append(f"{doc['file']}: anchor signature missing")
+                if sig and not signer.verify(canonical_json(payload), sig, "keel-chain-head"):
+                    problems.append(f"{doc['file']}: anchor signature invalid")
+            except (ValueError, TypeError, KeyError, OSError):
+                problems.append("invalid anchor")
         return problems
 
 
@@ -174,6 +278,11 @@ class Store:
     def __init__(self, settings: Settings):
         self.settings = settings
         r = settings.root
+        if not settings.signing_key and not settings.development:
+            raise KeelError(503, "signing_required")
+        if r.exists() and (not r.is_dir() or r.is_symlink() or r.stat().st_uid != os.geteuid() or (r.stat().st_mode & 0o777) != 0o700):
+            raise KeelError(503, "unsafe_storage_root")
+        r.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.root = r
         self.repo = r / "repo"
         self.originals = r / "originals"
@@ -184,6 +293,9 @@ class Store:
                   self.intake, self.secrets):
             d.mkdir(parents=True, exist_ok=True)
         os.chmod(self.secrets, 0o700)
+        for d in (self.repo, self.originals, self.originals / "meta", self.originals / "sha256", r / "events", r / "audit", self.derived, self.intake, self.secrets):
+            if d.exists() and (d.is_symlink() or d.stat().st_uid != os.geteuid() or d.stat().st_mode & 0o022):
+                raise KeelError(503, "unsafe_storage_directory")
         self.events = ChainLog(r / "events", "recorded_time")
         self.audit = ChainLog(r / "audit", "time")
         self.signer = Signer(settings.signing_key, self.secrets / "allowed_signers")
@@ -191,6 +303,13 @@ class Store:
         self._depth = 0
         self._lockfile = None
         self._snapshots: dict[str, dict[str, bytes]] = {}
+        self.signer.ensure_allowed_signers()
+        if not (self.secrets / "ledger-key.json").exists():
+            with self.write_lock():
+                if not (self.secrets / "ledger-key.json").exists():
+                    self.secret_save("ledger-key.json", os.urandom(32).hex())
+        for log in (self.events, self.audit):
+            log.store = self
 
     # ---- locking: one writer across threads and processes (service + CLI)
     @contextmanager
@@ -202,6 +321,7 @@ class Store:
                 # another process may have appended: forget cached chain heads
                 self.events._head = None
                 self.audit._head = None
+                self.recover_transaction()
             self._depth += 1
             try:
                 yield
@@ -221,7 +341,80 @@ class Store:
         tmp = p.with_suffix(".tmp")
         tmp.write_text(json.dumps(value, indent=1, sort_keys=True))
         os.chmod(tmp, 0o600)
+        with tmp.open("rb") as fh:
+            os.fsync(fh.fileno())
         tmp.replace(p)
+        fsync_dir(p.parent)
+
+    _transaction_zones = ("repo", "originals", "events", "audit", "intake", "derived", "secrets")
+
+    def begin_transaction(self, operation):
+        journal = self.root / ".transaction"
+        journal.mkdir(mode=0o700)
+        for zone in self._transaction_zones:
+            source = self.root / zone
+            if source.exists():
+                shutil.copytree(source, journal / zone, ignore=shutil.ignore_patterns(".write.lock"))
+        for path in journal.rglob("*"):
+            if path.is_file():
+                with path.open("rb") as fh:
+                    os.fsync(fh.fileno())
+            elif path.is_dir():
+                fsync_dir(path)
+        (journal / "operation").write_bytes(canonical_json(operation))
+        with (journal / "operation").open("rb") as fh:
+            os.fsync(fh.fileno())
+        fsync_dir(journal)
+        fsync_dir(self.root)
+
+    def recover_transaction(self):
+        journal = self.root / ".transaction"
+        if not journal.exists():
+            return
+        if (journal / "operation").exists() and not (journal / "committed").exists():
+            # Idempotent recovery: keep the immutable undo snapshot until all zones are restored.
+            for zone in self._transaction_zones:
+                target, backup = self.root / zone, journal / zone
+                if zone == "secrets":
+                    for path in target.iterdir():
+                        if path.name != ".write.lock":
+                            path.unlink()
+                    if backup.exists():
+                        shutil.copytree(backup, target, dirs_exist_ok=True)
+                else:
+                    if target.exists():
+                        shutil.rmtree(target)
+                    if backup.exists():
+                        shutil.copytree(backup, target)
+            self._snapshots = {}
+            self.events._head = self.audit._head = None
+        self.flush_effects()
+        shutil.rmtree(journal)
+        fsync_dir(self.root)
+
+    def flush_effects(self):
+        for zone in self._transaction_zones:
+            base = self.root / zone
+            if not base.exists():
+                continue
+            for path in base.rglob("*"):
+                if path.is_file() and path.name != ".write.lock":
+                    with path.open("rb") as fh:
+                        os.fsync(fh.fileno())
+                elif path.is_dir():
+                    fsync_dir(path)
+            fsync_dir(base)
+        fsync_dir(self.root)
+
+    def finish_transaction(self):
+        journal = self.root / ".transaction"
+        self.flush_effects()
+        (journal / "committed").write_bytes(b"committed")
+        with (journal / "committed").open("rb") as fh:
+            os.fsync(fh.fileno())
+        fsync_dir(journal)
+        shutil.rmtree(journal)
+        fsync_dir(self.root)
 
     # ---- git
     def git(self, *args: str, input: bytes | None = None, env: dict | None = None) -> str:
@@ -284,6 +477,9 @@ class Store:
 
     def commit(self, changes: dict[str, bytes | None], message: str) -> str:
         """One commit on top of the trusted head. `None` deletes a path. Caller holds the write lock."""
+        from .service import scan_for_secrets
+        if any(scan_for_secrets(data) for data in changes.values() if data is not None) or scan_for_secrets(message.encode()):
+            raise KeelError(422, "refused_by_policy", "credential_material")
         base = self.trusted_head()
         env = {"GIT_AUTHOR_NAME": COMMITTER[0], "GIT_AUTHOR_EMAIL": COMMITTER[1],
                "GIT_COMMITTER_NAME": COMMITTER[0], "GIT_COMMITTER_EMAIL": COMMITTER[1]}
@@ -338,7 +534,14 @@ class Store:
 
     # ---- originals (content addressed)
     def original_path(self, sha: str) -> Path:
-        return self.originals / "sha256" / sha[:2] / sha[2:4] / sha
+        if not re.fullmatch(r"[0-9a-f]{64}", sha):
+            raise KeelError(404, "not_found")
+        if (self.originals / "sha256").is_symlink():
+            raise KeelError(404, "not_found")
+        path = self.originals / "sha256" / sha[:2] / sha[2:4] / sha
+        if not path.resolve().is_relative_to((self.originals / "sha256").resolve()):
+            raise KeelError(404, "not_found")
+        return path
 
     def put_original(self, data: bytes) -> tuple[str, bytes]:
         sha = sha256_hex(data)
@@ -347,7 +550,10 @@ class Store:
             p.parent.mkdir(parents=True, exist_ok=True)
             tmp = p.with_suffix(".tmp")
             tmp.write_bytes(data)
+            with tmp.open("rb") as fh:
+                os.fsync(fh.fileno())
             tmp.replace(p)
+            fsync_dir(p.parent)
             os.chmod(p, 0o444)
         return sha, p.read_bytes()
 
@@ -359,7 +565,13 @@ class Store:
         os.chmod(p, 0o444)
 
     def original_meta(self, ident: str) -> dict | None:
+        if not re.fullmatch(r"or_[A-Za-z0-9_-]+", ident):
+            raise KeelError(404, "not_found")
+        if (self.originals / "meta").is_symlink():
+            raise KeelError(404, "not_found")
         p = self.originals / "meta" / f"{ident}.json"
+        if p.is_symlink() or not p.resolve().is_relative_to((self.originals / "meta").resolve()):
+            raise KeelError(404, "not_found")
         return json.loads(p.read_bytes()) if p.exists() else None
 
     def all_original_meta(self) -> list[dict]:
@@ -380,3 +592,11 @@ class Store:
 
 def utc_day(ts: str) -> str:
     return datetime.fromisoformat(ts.replace("Z", "+00:00")).astimezone(timezone.utc).strftime("%Y/%m/%d")
+
+
+def fsync_dir(path):
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)

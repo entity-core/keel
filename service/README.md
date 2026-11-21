@@ -41,9 +41,11 @@ sudo install -d -m 0750 -g keel /etc/keel /etc/keel/tls
 sudo git clone <your copy of the keel repository> /opt/keel
 cd /opt/keel/service
 sudo python3.12 -m venv .venv
-sudo .venv/bin/pip install .            # versions are pinned in pyproject.toml
+sudo .venv/bin/pip install --only-binary=:all: --require-hashes -r build-requirements.lock
+sudo .venv/bin/pip install --only-binary=:all: --require-hashes -r requirements.lock
+sudo .venv/bin/pip install --no-deps --no-build-isolation .
 
-# 3. Signing key for commits and chain heads (recommended; without it the service runs unsigned and warns)
+# 3. Signing key for commits and chain heads (required for production; unsigned mode requires explicit KEEL_DEVELOPMENT=1)
 sudo -u keel install -d -m 0700 /var/lib/keel/secrets
 sudo -u keel ssh-keygen -q -t ed25519 -N '' -C keel-service -f /var/lib/keel/secrets/signing_key
 
@@ -77,7 +79,7 @@ a grant-issuing right), load the entity foundation, accept it, add 10–20 groun
 
 | Command | Purpose |
 | --- | --- |
-| `keel serve` | Run the contract service (TLS unless bound to loopback) |
+| `keel serve` | Run the contract service (TLS; explicit development permits loopback HTTP) |
 | `keel admin bootstrap --founding-decision F` | Once, at provisioning |
 | `keel admin revoke-credential ID --operator N --reason R` | Break-glass revocation (recorded as an incident) |
 | `keel admin issue-credential ACTOR --operator N --reason R` | Break-glass recovery credential for a human (recorded as an incident) |
@@ -101,7 +103,10 @@ The token file holds that runtime's own token, readable only by the agent's user
 ## Tests
 
 ```bash
-python3.12 -m venv .venv && .venv/bin/pip install -e '.[test]'
+python3.12 -m venv .venv
+.venv/bin/pip install --only-binary=:all: --require-hashes -r build-requirements.lock
+.venv/bin/pip install --only-binary=:all: --require-hashes -r requirements.lock
+.venv/bin/pip install --no-deps --no-build-isolation -e .
 .venv/bin/python -m pytest
 ```
 
@@ -110,3 +115,27 @@ Plain HTTP on `127.0.0.1` is allowed for tests only.
 ## License
 
 Apache-2.0. See [../LICENSE](../LICENSE).
+
+Production requires `KEEL_SIGNING_KEY`, TLS, and an owner-owned storage root with mode 0700.
+`KEEL_DEVELOPMENT=1` explicitly permits unsigned storage and loopback HTTP for synthetic tests/development;
+never use this flag with company data. Unknown or stale grounding health blocks agent context disclosure.
+Configure grounding questions before production agent use; authorized humans can inspect and repair grounding.
+
+Dependency locks include the existing direct pins, all installed runtime/test transitives, artifact SHA-256
+hashes from the local pip cache, and pinned build tooling. Install with `--require-hashes`; build the local
+project with `--no-deps --no-build-isolation` so an isolated builder cannot fetch unreviewed tooling.
+The lock covers Linux/macOS Python 3.12 and later; adding a platform, extra or dependency requires a new
+reviewed lock. This is reproducibility evidence, not a vulnerability audit.
+
+Human rotation: `POST /v1/credentials` with the caller's own human `principal` revokes prior credentials.
+Recovery: the subject starts `POST /v1/enrollments`, retaining the code privately. A distinct current
+governance member approves `POST /v1/enrollments/{id}/approve` (no code or token is returned). The subject
+redeems `POST /v1/enrollments/{id}/redeem` with `subject` and `enrollment_code`; the token is returned once.
+Codes expire after 30 minutes. A subject who has lost every credential needs audited host-assisted
+identity verification and `keel admin enroll-human`, which supplies only the subject's enrollment code;
+normal governance approval and subject redemption still follow. Host token break-glass is a separate command.
+
+Bootstrap writes a durable reservation before provisioning. An interrupted bootstrap stays closed for
+explicit host diagnosis/recovery; it cannot be reopened by retrying the contract. Contract writes use a
+fsynced undo journal, recovered under the common lock before further access. Existing unverified v0 logs
+require an explicit migration; they are never silently authenticated on startup.

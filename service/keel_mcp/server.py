@@ -12,7 +12,9 @@ from __future__ import annotations
 import os
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
+import ipaddress
+import stat
 
 import httpx
 from mcp.server.mcpserver import MCPServer
@@ -25,14 +27,26 @@ TOOLS = ("keel_whoami", "keel_status", "keel_retrieve", "keel_get_item", "keel_l
 
 
 class KeelClient:
-    def __init__(self, url: str, token_file: str, ca: str | None = None, transport: httpx.BaseTransport | None = None):
+    def __init__(self, url: str, token_file: str, ca: str | None = None, transport: httpx.BaseTransport | None = None, *, development: bool = False):
+        parsed = urlsplit(url)
+        try:
+            loopback = ipaddress.ip_address(parsed.hostname).is_loopback
+        except ValueError:
+            loopback = parsed.hostname == "localhost"
+        if parsed.username or parsed.password or (parsed.scheme != "https" and not (development and loopback and parsed.scheme == "http")):
+            raise ValueError("HTTPS required; development HTTP is loopback only")
         self.url, self.token_file = url, token_file
         self.http = httpx.Client(base_url=url, timeout=30, verify=ca or True, transport=transport)
 
     def call(self, method: str, path: str, *, json: Any = None, params: dict | None = None,
              idempotency_key: str | None = None) -> Any:
         try:
-            token = Path(self.token_file).read_text().strip()
+            fd = os.open(self.token_file, os.O_RDONLY | os.O_NOFOLLOW)
+            with os.fdopen(fd) as fh:
+                info = os.fstat(fh.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+                    raise ToolError("keel_unavailable: unsafe token file custody")
+                token = fh.read().strip()
         except OSError as exc:
             raise ToolError("keel_unavailable: token file unreadable") from exc
         headers = {"Authorization": f"Bearer {token}"}
@@ -154,7 +168,7 @@ def main() -> None:
     url, token_file = os.environ.get("KEEL_URL"), os.environ.get("KEEL_TOKEN_FILE")
     if not url or not token_file:
         raise SystemExit("KEEL_URL and KEEL_TOKEN_FILE must be set")
-    build_server(KeelClient(url, token_file, os.environ.get("KEEL_CA_BUNDLE"))).run("stdio")
+    build_server(KeelClient(url, token_file, os.environ.get("KEEL_CA_BUNDLE"), development=os.environ.get("KEEL_DEVELOPMENT") == "1")).run("stdio")
 
 
 if __name__ == "__main__":
