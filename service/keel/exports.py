@@ -6,6 +6,7 @@ import json
 import shutil
 import subprocess
 from dataclasses import replace
+from datetime import datetime, timezone
 from pathlib import Path
 
 import yaml
@@ -48,10 +49,23 @@ def build_export(service: Service, out: Path, scope: list[str] | None, include_a
                  producing: dict, principal: Principal | None = None) -> dict:
     """Authorized bundle. Mixed records use a signed, content-minimal projection ledger."""
     store, m = service.store, service.model()
+    # Catch up completed-day anchors under the same writer lock, after verifying
+    # every source record and existing anchor. A rewrite can never be blessed.
+    if not service.settings.development:
+        with store.write_lock():
+            for log in (store.events, store.audit):
+                if log.verify_authenticated() or log.verify_anchors(store.signer, require_completed=False):
+                    raise KeelError(503, "keel_blocked", "export_source_integrity_failed")
+                today = datetime.now(timezone.utc).strftime("%Y/%m/%d.jsonl")
+                for day in log.files():
+                    if str(day.relative_to(log.dir)) < today and not day.with_suffix(".final.json").exists():
+                        log.anchor(store.signer, day)
     if (store.events.verify_authenticated() or store.audit.verify_authenticated() or
         store.events.verify_anchors(store.signer, require_completed=not service.settings.development) or
         store.audit.verify_anchors(store.signer, require_completed=not service.settings.development)):
         raise KeelError(503, "keel_blocked", "export_source_integrity_failed")
+    if out.is_relative_to(store.root):
+        store.journal_path(out)
     out.mkdir(parents=True)
     head = store.trusted_head()
     selected = [i for i in service.all_items(m) if _in_scope(i["collection"], scope) and

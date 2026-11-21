@@ -118,8 +118,8 @@ Apache-2.0. See [../LICENSE](../LICENSE).
 
 Production requires `KEEL_SIGNING_KEY`, TLS, and an owner-owned storage root with mode 0700.
 `KEEL_DEVELOPMENT=1` explicitly permits unsigned storage and loopback HTTP for synthetic tests/development;
-never use this flag with company data. Unknown or stale grounding health blocks agent context disclosure.
-Configure grounding questions before production agent use; authorized humans can inspect and repair grounding.
+never use this flag with company data. With configured questions, failed, missing or stale grounding health blocks agent context disclosure.
+Without questions health is unknown and first use remains available. Humans retain access under their grants.
 
 Dependency locks include the existing direct pins, all installed runtime/test transitives, artifact SHA-256
 hashes from the local pip cache, and pinned build tooling. Install with `--require-hashes`; build the local

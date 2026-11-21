@@ -53,6 +53,8 @@ def test_tools_call_the_contract_and_report_blocked(keel, tmp_path):
     assert who["principal_type"] == "agent_runtime"
     out = asyncio.run(server.call_tool("keel_ingest", {"collection": "col_product", "item": "from mcp"}))
     assert not out.is_error
+    assert keel.change_system("keel://system/checks/grounding", {"questions": [
+        {"id": "q_mcp", "question": "q", "expected_refs": ["keel://originals/or_missing"]}]}).status_code == 200
     keel.service.set_health("retrieval", False, "test")
     with pytest.raises(ToolError, match="keel_blocked"):
         asyncio.run(server.call_tool("keel_retrieve", {"question": "q", "purpose": "p"}))

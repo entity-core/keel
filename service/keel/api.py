@@ -71,7 +71,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     def principal(request: Request, authorization: str | None = Header(default=None)) -> Principal:
         token = authorization[7:].strip() if authorization and authorization.lower().startswith("bearer ") else None
-        return service.authenticate(token, request.state.rid)
+        return service.authenticate(token, request.state.rid, request.client.host if request.client else "unknown")
 
     def write(request: Request, p: Principal, endpoint: str, key: str | None, body: Any, fn, redact=None) -> dict:
         return service.idempotent(p, endpoint, key, canonical_json(body) if body is not None else b"", fn, redact)
@@ -193,8 +193,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/v1/enrollments/{eid}/redeem")
     def enrollment_redeem(eid: str, request: Request, body: dict[str, Any] = Body(...)):
-        # Apply the same bounded ingress budget even without an ordinary bearer credential.
-        service.limit_enrollment_attempts()
+        # Strict, separate source/code budgets for this unauthenticated path.
+        service.limit_enrollment_attempts(request.client.host if request.client else "unknown", body.get("enrollment_code"))
         return service.enrollment_redeem(eid, body.get("enrollment_code"), body.get("subject"), request.state.rid)
 
     @app.delete("/v1/credentials/{credential_id}")

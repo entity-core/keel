@@ -201,19 +201,37 @@ def test_review_05_stream_limits_and_malformed_length(keel, header):
     assert response.status_code == (400 if header == 'invalid' else 413)
 
 
-def test_review_05_zip_bombs_and_ambiguous_entries():
+@pytest.mark.parametrize('kind', ['ratio', 'size', 'count', 'total', 'duplicate', 'symlink'])
+def test_review_05_zip_bombs_and_ambiguous_entries(kind):
     from keel.intake import _container
-    for kind in ('bomb', 'duplicate', 'symlink'):
-        buffer = io.BytesIO()
-        with zipfile.ZipFile(buffer, 'w', compression=zipfile.ZIP_DEFLATED) as z:
-            if kind == 'bomb':
-                z.writestr('items/huge.txt', b'X' * 1024 * 1024)
-            elif kind == 'duplicate':
-                z.writestr('items/a', 'one'); z.writestr('items/a', 'two')
-            else:
-                info = zipfile.ZipInfo('items/link'); info.external_attr = (0o120777 << 16); z.writestr(info, '../../secrets')
-        with pytest.raises(KeelError):
-            _container(buffer.getvalue())
+    base = base64.b64decode(_package({}, {}, {}))
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(base)) as source, zipfile.ZipFile(buffer, 'w') as z:
+        for name in source.namelist():
+            z.writestr(name, source.read(name))
+        if kind == 'ratio':
+            z.writestr('items/huge.txt', b'X' * 1024 * 1024, compress_type=zipfile.ZIP_DEFLATED)
+        elif kind == 'size':
+            z.writestr('items/huge.txt', b'X' * (11 * 1024 * 1024), compress_type=zipfile.ZIP_STORED)
+        elif kind == 'count':
+            for n in range(995):
+                z.writestr(f'items/{n}', b'x')
+        elif kind == 'total':
+            # Compress below the outer cap without triggering the per-entry ratio cap.
+            content = os.urandom(128 * 1024) + b'X' * (8 * 1024 * 1024 - 128 * 1024)
+            for n in range(7):
+                z.writestr(f'items/{n}', content, compress_type=zipfile.ZIP_DEFLATED)
+        elif kind == 'duplicate':
+            z.writestr('items/a', 'one')
+            z.writestr('items/a', 'two')
+        else:
+            info = zipfile.ZipInfo('items/link')
+            info.external_attr = (0o120777 << 16)
+            z.writestr(info, '../../secrets')
+    expected = 'special_or_duplicate_entry' if kind in ('duplicate', 'symlink') else 'package_expansion_limit'
+    with pytest.raises(KeelError) as exc:
+        _container(buffer.getvalue())
+    assert exc.value.reason_code == expected
 
 
 # 6
@@ -311,7 +329,7 @@ def test_review_08_non_governance_member_cannot_issue_founder_grant(tmp_path, fo
     k = Keel(tmp_path / 'k', yaml.safe_dump(fd).encode())
     admin = k.result['tokens']['act_admin']['token']
     response = k.post('/v1/grants', admin, {'actor': 'act_founder_a', 'purpose': 'test',
-                     'data_classes': ['product_knowledge'], 'operations': ['read']})
+                     'data_classes': ['product_knowledge'], 'operations': ['read'], 'expires_at': '2027-06-01T00:00:00Z'})
     assert response.status_code == 422
     grant = dict(k.service.model().grants_for('act_founder_a')[0].raw)
     response = k.change_system('keel://system/grant/' + grant['id'], grant, acceptor=admin)
@@ -516,6 +534,7 @@ def test_review_17_client_cannot_assert_internal_origin(keel):
 @pytest.mark.parametrize('health', ['failed', 'missing', 'stale'])
 def test_review_18_grounding_gate_all_context_routes(keel, health):
     item = keel.accepted_knowledge('gated context')
+    assert keel.change_system('keel://system/checks/grounding', {'questions': [{'id': 'q_gate', 'question': 'gated context', 'expected_refs': [item['ref']]}]}).status_code == 200
     path = keel.service.store.derived / 'health.json'
     if health == 'failed': keel.service.set_health('retrieval', False)
     elif health == 'missing': path.unlink()
@@ -535,8 +554,9 @@ def test_review_19_unauthenticated_requests_have_bounded_writes(keel):
     before = len(list(service.store.audit.records()))
     statuses = [client.get('/v1/whoami', headers={'Authorization': 'Bearer invalid'}).status_code for _ in range(100)]
     assert statuses.count(401) == 15 and statuses.count(429) == 85
-    assert len(service._auth_failures) <= 3 and len(service._preauth) <= 15
+    assert len(service._auth_failures) <= 3 and all(len(q) <= 15 for q in service._preauth.values())
     assert len(list(service.store.audit.records())) - before <= 1
+    assert client.get('/v1/whoami', headers=keel.h(keel.a)).status_code == 200
 
 
 # 20
@@ -547,8 +567,13 @@ def test_review_20_delegation_recipient_retention_cannot_widen(keel, recipient, 
     assert keel.change_system('keel://system/grant/' + own.id,
          dict(own.raw, output_recipients=['internal_draft_review'], retention='delete_after_task'), acceptor=keel.a).status_code == 200
     response = keel.post('/v1/grants', keel.b, {'actor': 'agt_research_a', 'purpose': 'test',
-       'data_classes': ['product_knowledge'], 'operations': ['read'], 'output_recipients': recipient, 'retention': retention})
+       'data_classes': ['product_knowledge'], 'operations': ['read'], 'expires_at': '2027-06-01T00:00:00Z', 'output_recipients': recipient, 'retention': retention})
     assert response.status_code == 403
+    assert response.json()['reason_code'] == 'grant_exceeds_issuer'
+    matching = keel.post('/v1/grants', keel.b, {'actor': 'agt_research_a', 'purpose': 'test',
+       'data_classes': ['product_knowledge'], 'operations': ['read'], 'expires_at': '2027-06-01T00:00:00Z',
+       'output_recipients': ['internal_draft_review'], 'retention': 'delete_after_task'})
+    assert matching.status_code == 200, matching.text
 
 
 # 21
@@ -641,7 +666,7 @@ def test_review_cli_checks_hold_common_writer_lock(keel, name, monkeypatch):
             return original(*args, **kwargs)
         monkeypatch.setattr(checks, helper, guarded)
     result = getattr(checks, name)(keel.service, record=False)
-    assert result['passed'] is True
+    assert result['passed'] is (None if name == 'check_grounding' else True)
     assert finished.wait(2)
     for thread in threads: thread.join(timeout=2)
 

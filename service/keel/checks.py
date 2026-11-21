@@ -29,6 +29,8 @@ def consistent_check(fn):
 def grounding_answers(service: Service, limit: int = 10) -> dict[str, list[str]]:
     """Server-side retrieval over all accepted content (no principal narrowing) for each check question."""
     m = service.model()
+    if not m.grounding:
+        return {}
     items = service.all_items(m)
     out = {}
     for q in m.grounding:
@@ -48,8 +50,8 @@ def check_grounding(service: Service, record: bool = True) -> dict:
         passed = bool(expected) and all(e in got for e in expected)
         results.append({"id": q["id"], "passed": passed, "expected_refs": expected, "returned_refs": got})
     # No questions yet (expected refs exist only after content is loaded): "not configured", reported as
-    # unknown/blocked production health; explicit development permits synthetic first use.
-    ok = all(r["passed"] for r in results) if results else (True if service.settings.development else None)
+    # unknown health; first use is allowed until questions are configured.
+    ok = all(r["passed"] for r in results) if results else None
     outcome = {"check": "grounding", "passed": ok, "questions": len(results),
                "failed": [r["id"] for r in results if not r["passed"]],
                "detail": results if results else "no grounding questions defined in system/checks/grounding.yaml"}

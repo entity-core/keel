@@ -101,7 +101,8 @@ class Service:
         self.store = Store(settings)
         self._models: dict[str, SystemModel] = {}
         self._auth_failures: deque[float] = deque(maxlen=settings.auth_failure_incident_threshold)
-        self._preauth: deque[float] = deque()
+        self._preauth = {}
+        self._redeem_rate = {}
         self._auth_summary_epoch = 0.0
         self._foreign_seen = set()
         self._ref_state = None
@@ -191,13 +192,7 @@ class Service:
 
     # ================================================================== auth
     @coordinated
-    def authenticate(self, token: str | None, rid: str) -> Principal:
-        now = time.monotonic()
-        while self._preauth and self._preauth[0] < now - 60:
-            self._preauth.popleft()
-        if len(self._preauth) >= self.settings.rate_limit_per_minute:
-            raise KeelError(429, "rate_limited")
-        self._preauth.append(now)
+    def authenticate(self, token: str | None, rid: str, source: str = "local") -> Principal:
         creds = self.store.secret_load("credentials.json", {})
         h = sha256_hex(token.encode()) if token else None
         rec = next((c for c in creds.values() if h and pysecrets.compare_digest(c["hash"], h)), None)
@@ -209,6 +204,7 @@ class Service:
         elif rec.get("expires_at") and to_utc(rec["expires_at"]) <= utc_now():
             reason = "expired"
         if reason:
+            self._limit_failed_attempt(source, h or "missing")
             self._count_auth_failure(rid)
             raise KeelError(401, "unauthenticated", reason)
         p = Principal(credential_id=rec["id"], principal_type=rec["principal_type"], actor_id=rec.get("actor_id"),
@@ -305,6 +301,13 @@ class Service:
                 raise KeelError(422, "refused_by_policy", "credential_material")
         with self.store.write_lock():
             index = self.store.secret_load("idempotency.json", {})
+            # Discard ordinary failures left by the first-round implementation.
+            entry = index.get(index_key)
+            if entry and entry["status"] >= 400 and not (
+                entry["status"] == 409 and entry["response"].get("reason_code") == "stale_base_revision"
+            ):
+                del index[index_key]
+                self.store.secret_save("idempotency.json", index)
             if index_key in index:
                 entry = index[index_key]
                 if entry["body_sha256"] != body_hash:
@@ -320,11 +323,18 @@ class Service:
                 status = 200
                 stored = redact(response) if redact else response
             except KeelError as e:
-                keep = e.extra.pop("_store", False) or e.reason_code == "credential_material_quarantined"
+                durable = e.extra.pop("_store", False)
+                keep = durable or e.reason_code == "credential_material_quarantined"
+                cache = e.status == 409 and e.reason_code == "stale_base_revision"
                 if not keep:
                     self.store.recover_transaction()
                     self._models = {}
                     self._status_cache = None
+                if not cache:
+                    if keep:
+                        self.store.finish_transaction()
+                    raise
+                if not keep:
                     self.store.begin_transaction({"key": index_key, "body_sha256": body_hash, "endpoint": endpoint})
                 status = e.status
                 stored = {"error": e.error, "reason_code": e.reason_code, **e.extra}
@@ -354,9 +364,14 @@ class Service:
             return self._status_cache[1]
         idx: dict[str, str] = {}
         rev = {e: o for o, e in OUTCOMES.items()}
-        for ev in self.store.events.records():
+        if self._status_cache:
+            idx.update(self._status_cache[1])
+        start = getattr(self, "_status_record_count", 0) if self._status_cache else 0
+        for ev in self.store.events._verified_records[start:]:
             if ev["event_type"] in rev and ev.get("target_ref", "").startswith("keel://originals/"):
                 idx[ev["target_ref"]] = rev[ev["event_type"]]
+        self._status_record_count = len(self.store.events._verified_records)
+        self.store.journal_path(self.store.derived / "status-index.json")
         (self.store.derived / "status-index.json").write_bytes(canonical_json(idx))
         self._status_cache = (head, idx)
         return idx
@@ -492,13 +507,13 @@ class Service:
         health = json.loads((self.store.derived / "health.json").read_text()) \
             if (self.store.derived / "health.json").exists() else {}
         h = health.get("retrieval", {})
+        if not self.model().grounding:
+            return True
         return h.get("healthy") is True and time.time() - h.get("checked_epoch", 0) < 26 * 3600
 
     def require_context_health(self, p):
-        if not self.retrieval_healthy():
-            m = self.model()
-            if p.principal_type != "human" or not (m.has_right(p.actor_id, "system") or m.has_right(p.actor_id, "audit")):
-                raise KeelError(503, "keel_blocked", "retrieval_unhealthy")
+        if p.principal_type == "agent_runtime" and not self.retrieval_healthy():
+            raise KeelError(503, "keel_blocked", "retrieval_unhealthy")
 
     def search(self, m: SystemModel, question: str, candidates: list[dict],
                limit: int = 10) -> tuple[list[tuple[dict, float]], dict[str, str]]:
@@ -626,6 +641,8 @@ class Service:
         qid = new_id("qr")
         d = self.store.intake / "quarantine"
         d.mkdir(exist_ok=True)
+        self.store.journal_path(d / qid)
+        self.store.journal_path(d / f"{qid}.json")
         (d / qid).write_bytes(data)
         (d / f"{qid}.json").write_text(json.dumps(info))
         return qid
@@ -1174,6 +1191,12 @@ class Service:
         else:
             self.require_right(m, p, "grant_issue")
         agent = m.agents.get(principal or "")
+        if agent and agent.get("owner") != p.actor_id:
+            if p.actor_id not in m.governance_layer:
+                raise KeelError(403, "agent_credential_authority_required")
+            for grant in m.grants_for(principal):
+                if grant.usable():
+                    self._check_grant_within_issuer(m, p, grant)
         if agent and agent.get("state", "active") != "active":
             raise KeelError(422, "refused_by_policy", "agent_definition_inactive")
         if body.get("expires_at"):
@@ -1196,13 +1219,27 @@ class Service:
                              "runtime_id": rec.get("runtime_id"), "expires_at": rec.get("expires_at")}
         return out
 
-    def limit_enrollment_attempts(self):
+    def _limit_failed_attempt(self, source, digest, *, redemption=False):
         now = time.monotonic()
-        while self._preauth and self._preauth[0] < now - 60:
-            self._preauth.popleft()
-        if len(self._preauth) >= self.settings.rate_limit_per_minute:
+        buckets = self._redeem_rate if redemption else self._preauth
+        limit = min(5, self.settings.rate_limit_per_minute) if redemption else self.settings.rate_limit_per_minute
+        # Expire buckets, and fail closed for unknown keys at capacity (no eviction bypass).
+        for key in list(buckets):
+            q = buckets[key]
+            while q and q[0] < now - 60:
+                q.popleft()
+            if not q:
+                del buckets[key]
+        keys = [("source", source), ("digest", digest)]
+        if any(len(buckets.get(key, ())) >= limit for key in keys) or len(buckets) + sum(key not in buckets for key in keys) > 4096:
             raise KeelError(429, "rate_limited")
-        self._preauth.append(now)
+        for key in keys:
+            buckets.setdefault(key, deque()).append(now)
+
+    @coordinated
+    def limit_enrollment_attempts(self, source="local", code=None):
+        digest = sha256_hex(str(code or "missing").encode())
+        self._limit_failed_attempt(source, digest, redemption=True)
 
     def enrollment_start(self, p, rid):
         self.require_human(p, "human_enrollment")
@@ -1296,11 +1333,14 @@ class Service:
         return {"keel_version": KEEL_VERSION, "api_versions": API_VERSIONS,
                 "export_format_version": EXPORT_FORMAT_VERSION,
                 "functions": ["ingest", "retrieve", "items", "knowledge", "propose", "proposals", "accept", "events",
-                              "grants", "credentials", "exports", "intake-packages"],
+                              "grants", "credentials", "enrollments", "exports", "intake-packages"],
                 "endpoints": {"whoami": "/v1/whoami", "status": "/v1/status", "ingest": "/v1/ingest",
                               "retrieve": "/v1/retrieve", "items": "/v1/items", "knowledge": "/v1/knowledge",
                               "propose": "/v1/propose", "proposals": "/v1/proposals", "accept": "/v1/accept",
                               "events": "/v1/events", "grants": "/v1/grants", "credentials": "/v1/credentials",
+                              "enrollments": "/v1/enrollments",
+                              "enrollment_approve": "/v1/enrollments/{id}/approve",
+                              "enrollment_redeem": "/v1/enrollments/{id}/redeem",
                               "exports": "/v1/exports", "intake_packages": "/v1/intake-packages"}}
 
     def whoami(self, p: Principal) -> dict:
@@ -1351,6 +1391,7 @@ class Service:
             health = json.loads(path.read_text()) if path.exists() else {}
             health[function] = {"healthy": healthy, "checked_at": utc_now(), "checked_epoch": time.time(),
                                 "detail": detail}
+            self.store.journal_path(path)
             path.write_text(json.dumps(health, indent=1))
 
 

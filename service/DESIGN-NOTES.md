@@ -246,3 +246,72 @@ and manifest; it does not claim filtered original signatures form an unchanged s
 
 Live impact: none. No remote, production deployment, credential activation or repository Git write is
 part of this fix package. Tests create isolated synthetic repositories in pytest temporary storage.
+
+## Review fixes round 2
+
+2026-11-22. This section supersedes conflicting first-round choices above, including failure caching,
+whole-store snapshots, global preauthentication budgets, and blocking unconfigured grounding/human access.
+The human self-rotation and enrollment exceptions are now explicit in RA §4.2 and §5.2.
+
+| Review item | Fix | Regression coverage |
+| --- | --- | --- |
+| R1: quadratic status reads | Verify records once at first use, then authenticate only new records. Retain verified offsets, prefix hashes, record IDs, head and record count in memory; the persistent authenticated checkpoint still binds the exact count/head. Each coordinated operation checks inode/size/mtime/ctime and the checkpoint; nested lookups reuse verification. Changed prefixes, removed files, unauthenticated tails and replayed IDs fail closed. Extend the status projection from new verified events. | `test_round2_scale_1000_originals`, `test_round2_warm_status_cache_detects_tampering`; original finding 3 restart/unsigned tests |
+| R2: whole-store copying/fsync | Undo entries are fsynced before each affected path changes. Existing JSON/ref files have individual backups; append-only logs/commit lists record their prior length; new immutable originals register creation only and are never copied. New intake/export directories register creation and flush their own outputs. Git fsyncs committed objects; refs and trust metadata are journalled. Recovery reverses those entries under the writer lock; the committed marker follows durable effects and the success/stale-base receipt. | `test_round2_journal_cost_independent_of_original_bytes` (128 MiB existing blobs, equal backup bytes, bounded latency, no original reads); `test_round2_git_commit_crash_recovery`; original finding 13 crash/intake tests |
+| R3 / finding 19 | Only failed credentials consume source-address and presented-token-digest budgets. Valid credentials retain independent per-credential limits even from an attacking source. Bucket count and incident writes are bounded; capacity refuses unknown failure buckets without evicting active limits. | `test_round2_failed_auth_budgets_are_independent` (both dimensions), strengthened finding 19 flood/valid-credential test |
+| R4: refusal caching | Cache successful results and only `409 stale_base_revision`. Authorization/validation/5xx failures roll back and remain retryable. Secret quarantine remains a removable durable effect without caching its refusal. Lazily remove ordinary failure entries written by round 1. | `test_round2_403_same_key_succeeds_after_grant`, `test_round2_errors_are_not_cached`, `test_round2_first_round_error_cache_can_retry`; existing stale-base replay tests |
+| Agent credential authority gap | In addition to the issuance right, require agent ownership or current governance membership with an active personal grant covering each active agent grant, including recipient/retention/expiry constraints. Inactive definitions remain refused. | `test_round2_agent_credential_cannot_borrow_owner_authority`: narrowed B cannot read board content or mint A's board-capable agent token; owner issuance succeeds |
+| Vacuous findings 5, 8, 20 tests | ZIPs include every required package file and valid manifest; independently exercise ratio, per-entry size, count, total size, duplicates and symlinks with exact reason codes. Direct governance/delegation requests have valid expiry; recipient/retention mismatches reach their checks, and matching delegation succeeds. | Rewritten `test_review_05_zip_bombs_and_ambiguous_entries`, `test_review_08_non_governance_member_cannot_issue_founder_grant`, `test_review_20_delegation_recipient_retention_cannot_widen` |
+| Grounding scope and first use | Failed/missing/stale configured health blocks agents only; humans retain ordinary scoped access. No questions yields `passed: null`, health `unknown`, and permits first use in signed and development modes. Skip content enumeration when there are no questions. | `test_round2_failed_grounding_blocks_only_agents`, `test_round2_no_questions_health_unknown_allows_first_use`, updated finding 18 and MCP tests |
+| Signed commit verification | Cache signature verdicts by immutable commit object ID; scan ref reachability on changes but verify only unseen commits. Foreign branches/tags still trigger incidents. | `test_round2_signed_verification_incremental_and_midnight_export`; existing foreign-tag and signed-commit tests |
+| Midnight export availability | Under the writer lock, verify source authentication and existing anchors, then sign missing completed-day anchors on demand before building exports. Existing anchors remain immutable, and corrupt sources cannot be blessed. | `test_round2_signed_verification_incremental_and_midnight_export`; original finding 4 anchoring tests |
+| R5: credential/enrollment contract | RA §4.2 documents human self-rotation, agent issuance coverage, private-code enrollment and recovery. §5.2 and discovery enumerate enrollment/start/approve/redeem. Redemption has its own strict five-attempt/minute source and code-digest budgets. | `test_round2_redeem_strict_limit_and_discovery`; original enrollment/rotation tests |
+
+### Confirmation against the old implementation
+
+Read-only `git archive ca4e9fd` extracted the old tree into `/tmp/keel-ca4e9fd-9iimj_1o`.
+Copied only the rewritten `tests/test_review_fixes.py` into that temporary tree, retained its old conftest,
+and ran the current virtualenv's Python from its `service` directory with that directory on `PYTHONPATH`:
+
+```text
+python -m pytest -q tests/test_review_fixes.py \
+  -k '05_zip or 20_delegation or 08_non_governance' --tb=short
+10 failed, 63 deselected, 1 warning in 4.18s
+```
+
+All six ZIP cases failed because old `_container` accepted the archive without raising. Finding 8's direct
+request returned 200 instead of 422; all three recipient/retention cases returned 200 instead of 403.
+These are substantive failures, with valid expiry and package metadata, not earlier validation failures.
+The raw comparison output was retained locally in `/tmp/keel-old-round2-results.txt` during verification.
+No repository `.git` writes or remote operations were used.
+
+### Verification result
+
+Executed the requested full command from `service`:
+
+```text
+DYLD_LIBRARY_PATH=/opt/homebrew/opt/expat/lib .venv/bin/python -m pytest -q
+133 passed, 6 warnings in 144.92s (0:02:24)
+SCALE 1000: retrieve=0.325079s list=0.281757s
+```
+
+The scale test measures actual HTTP requests after initial authenticated-ledger verification in a fresh
+service instance. Both requests are below one second and return results over 1,000 originals; list returns
+all 1,000. The cost regression adds 128 MiB of immutable originals and confirms identical undo-backup bytes,
+no reads of those originals during the write, and bounded write latency. The warnings are intentional
+unsigned-development fixtures and the duplicate ZIP fixture. `git diff --check` passed. The branch remains
+`service-v0-fixes` at `aac5d854c7c5adbb461af7c4e3e2ddb1c726809e`; only working-tree files changed.
+
+Remaining implementation limits: ledger changes require hashing the changed file's verified prefix to
+detect rewrites; only new records need JSON/authentication/signature verification. Metadata and file-set
+checks occur once per coordinated operation, and status resolution is constant time thereafter. Existing
+unchanged originals never contribute to transaction backup/fsync cost. Individual mutable JSON files are
+still rewritten as files, so their own size can affect a write. Signed Git history traversal remains linear
+in reachable commits, but signatures are checked only once per commit per process. As before, an attacker
+who controls the service account can replay an authentic current-day ledger/checkpoint pair after restart;
+completed-day anchors provide the independent immutable bound. If upgrading with an unfinished old-format
+whole-store snapshot journal, recover it with the prior implementation before upgrading; round 2 fails
+closed and preserves that snapshot rather than discarding it as an empty new-format journal. Recovery
+failures release the writer lock. New-format recovery tolerates lost/uncreated parent directories and
+fsyncs created directory links before the committed marker.
+
+Live impact: none. Working-tree edits only; the owner will commit. No push, remote contact or publishing.

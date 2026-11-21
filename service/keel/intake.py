@@ -152,6 +152,7 @@ def import_package(service: Service, p: Principal, body: dict, rid: str, idem: s
     with service.store.write_lock():
         if stage.exists():
             raise KeelError(409, "conflict", "package_already_imported")
+        service.store.journal_path(stage)
         stage.mkdir(parents=True)
         (stage / "package.zip").write_bytes(data)
         items = sorted(f for f in files if f.startswith("items/"))

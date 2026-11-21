@@ -92,6 +92,12 @@ class ChainLog:
         self.time_field = time_field
         self._head: str | None = None
         self._verified_auth: dict[str, bool] = {}
+        self._verified_files = {}
+        self._verified_records = []
+        self._verified_head = GENESIS
+        self._verified_ids = set()
+        self._verified_generation = None
+        self._verified_fingerprint = None
 
     def files(self) -> list[Path]:
         return sorted(self.dir.glob("[0-9][0-9][0-9][0-9]/[0-9][0-9]/[0-9][0-9].jsonl"))
@@ -114,6 +120,7 @@ class ChainLog:
         when = datetime.fromisoformat(record[self.time_field].replace("Z", "+00:00"))
         path = self.dir / when.strftime("%Y/%m/%d.jsonl")
         path.parent.mkdir(parents=True, exist_ok=True)
+        self.store.journal_path(path, append=True)
         record["prev_hash"] = self.head()
         if authenticated:
             record["service_auth"] = self.authenticate_bytes(canonical_json(record))
@@ -123,9 +130,12 @@ class ChainLog:
             fh.flush()
             os.fsync(fh.fileno())
         self._head = sha256_hex(line)
+        self.invalidate_verification()
         if authenticated:
-            self.store.secret_save(self.dir.name + "-checkpoint.json", self.checkpoint())
-        stored = path.read_bytes().splitlines()[-1]  # readback
+            self.store.secret_save(self.dir.name + "-checkpoint.json", self.checkpoint(len(self._verified_records) + 1, self._head))
+        with path.open("rb") as fh:
+            fh.seek(-len(line) - 1, os.SEEK_END)
+            stored = fh.read(len(line))  # readback of only the new record
         return path, stored
 
     def authenticate_bytes(self, data):
@@ -142,51 +152,89 @@ class ChainLog:
                 return self._verified_auth[cache_key]
             valid = bool(auth.get("signature")) and self.store.signer.verify(data, auth["signature"], "keel-ledger")
             if valid:
-                if len(self._verified_auth) >= 4096:
-                    self._verified_auth.clear()
                 self._verified_auth[cache_key] = True
             return valid
         key = bytes.fromhex(self.store.secret_load("ledger-key.json", ""))
         return hmac.compare_digest(hmac.new(key, data, "sha256").hexdigest(), auth.get("mac", ""))
 
-    def checkpoint(self):
-        lines = [line for f in self.files() for line in f.read_bytes().splitlines()]
-        payload = {"log": self.dir.name, "lines": len(lines), "head": sha256_hex(lines[-1]) if lines else GENESIS}
+    def checkpoint(self, count=None, head=None):
+        if count is None:
+            lines = [line for f in self.files() for line in f.read_bytes().splitlines()]
+            count, head = len(lines), sha256_hex(lines[-1]) if lines else GENESIS
+        payload = {"log": self.dir.name, "lines": count, "head": head}
         return dict(payload, service_auth=self.authenticate_bytes(canonical_json(payload)))
 
     def verify_authenticated(self):
-        problems = self.verify()
-        lines = [line for f in self.files() for line in f.read_bytes().splitlines()]
-        seen = set()
-        for line in lines:
-            try:
-                record = json.loads(line)
-                auth = record.pop("service_auth", None)
-                if not self.valid_auth(canonical_json(record), auth):
-                    problems.append("record authentication invalid")
-                ident = record.get("event_id") or record.get("audit_id")
-                if ident in seen:
-                    problems.append("record replay")
-                seen.add(ident)
-            except (ValueError, TypeError, KeelError):
-                problems.append("invalid authenticated record")
+        # One metadata check per coordinated operation; nested status lookups are O(1).
+        generation = self.store._generation
+        if self._verified_generation == generation:
+            return []
+        files = self.files()
+        cp_path = self.store.secrets / (self.dir.name + "-checkpoint.json")
+        def stamp(path):
+            st = path.stat()
+            return (st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+        fingerprint = tuple((str(f), stamp(f)) for f in files) + ((str(cp_path), stamp(cp_path) if cp_path.exists() else None),)
+        if fingerprint == self._verified_fingerprint:
+            self._verified_generation = generation
+            return []
+        problems = []
+        previous_files = list(self._verified_files)
+        incremental = files[:len(previous_files)] == previous_files
+        if previous_files and not incremental:
+            return ["verified ledger file set changed"]
+        records = list(self._verified_records) if incremental else []
+        seen = set(self._verified_ids) if incremental else set()
+        prev = self._verified_head if incremental else GENESIS
+        verified_files = {}
+        for f in files:
+            old = self._verified_files.get(f) if incremental else None
+            data = f.read_bytes()
+            offset = old[0] if old else 0
+            if old and (len(data) < offset or sha256_hex(data[:offset]) != old[1]):
+                return ["verified ledger prefix changed"]
+            for line in data[offset:].splitlines():
+                try:
+                    record = json.loads(line)
+                    if canonical_json(record) != line or record.get("prev_hash") != prev:
+                        problems.append("ledger chain invalid")
+                    unsigned = dict(record)
+                    auth = unsigned.pop("service_auth", None)
+                    if not self.valid_auth(canonical_json(unsigned), auth):
+                        problems.append("record authentication invalid")
+                    ident = record.get("event_id") or record.get("audit_id")
+                    if not ident or ident in seen:
+                        problems.append("record replay")
+                    seen.add(ident)
+                    records.append(record)
+                    prev = sha256_hex(line)
+                except (ValueError, TypeError, AttributeError, KeelError):
+                    problems.append("invalid authenticated record")
+            verified_files[f] = (len(data), sha256_hex(data))
         try:
             cp = self.store.secret_load(self.dir.name + "-checkpoint.json", None)
-        except (ValueError, TypeError):
-            cp = None
+            if cp is None:
+                if records:
+                    problems.append("checkpoint missing")
+            else:
+                cp = dict(cp)
+                auth = cp.pop("service_auth", None)
+                if not self.valid_auth(canonical_json(cp), auth):
+                    problems.append("checkpoint authentication invalid")
+                if cp.get("log") != self.dir.name or cp.get("lines") != len(records) or cp.get("head") != prev:
+                    problems.append("authenticated tail mismatch")
+        except (ValueError, TypeError, KeelError):
             problems.append("invalid checkpoint")
-        if cp is None:
-            if lines:
-                problems.append("checkpoint missing")
-        elif not isinstance(cp, dict):
-            problems.append("invalid checkpoint")
-        else:
-            auth = cp.pop("service_auth", None)
-            if not self.valid_auth(canonical_json(cp), auth):
-                problems.append("checkpoint authentication invalid")
-            if cp.get("lines") != len(lines) or cp.get("head") != (sha256_hex(lines[-1]) if lines else GENESIS):
-                problems.append("authenticated tail mismatch")
+        if not problems:
+            self._verified_files, self._verified_records = verified_files, records
+            self._verified_ids, self._verified_head = seen, prev
+            self._verified_fingerprint, self._verified_generation = fingerprint, generation
+            self._head = prev
         return problems
+
+    def invalidate_verification(self):
+        self._verified_generation = None
+        self._verified_fingerprint = None
 
     def records(self) -> Iterator[dict]:
         for f in self.files():
@@ -232,6 +280,7 @@ class ChainLog:
         head = sha256_hex(lines[-1]) if lines else GENESIS
         payload = {"file": str(day.relative_to(self.dir)), "lines": len(lines), "head": head}
         doc = dict(payload, signature=signer.sign(canonical_json(payload), "keel-chain-head"))
+        self.store.journal_path(existing)
         with existing.open("xb") as fh:
             fh.write(canonical_json(doc))
             fh.flush()
@@ -301,6 +350,9 @@ class Store:
         self.signer = Signer(settings.signing_key, self.secrets / "allowed_signers")
         self._lock = threading.RLock()
         self._depth = 0
+        self._generation = 0
+        self._transaction_entries = {}
+        self._verified_commits = {}
         self._lockfile = None
         self._snapshots: dict[str, dict[str, bytes]] = {}
         self.signer.ensure_allowed_signers()
@@ -318,10 +370,17 @@ class Store:
             if self._depth == 0:
                 self._lockfile = open(self.secrets / ".write.lock", "w")
                 fcntl.flock(self._lockfile, fcntl.LOCK_EX)
+                self._generation += 1
                 # another process may have appended: forget cached chain heads
                 self.events._head = None
                 self.audit._head = None
-                self.recover_transaction()
+                try:
+                    self.recover_transaction()
+                except BaseException:
+                    fcntl.flock(self._lockfile, fcntl.LOCK_UN)
+                    self._lockfile.close()
+                    self._lockfile = None
+                    raise
             self._depth += 1
             try:
                 yield
@@ -338,7 +397,9 @@ class Store:
 
     def secret_save(self, name: str, value: Any) -> None:
         p = self.secrets / name
+        self.journal_path(p)
         tmp = p.with_suffix(".tmp")
+        self.journal_path(tmp)
         tmp.write_text(json.dumps(value, indent=1, sort_keys=True))
         os.chmod(tmp, 0o600)
         with tmp.open("rb") as fh:
@@ -346,80 +407,120 @@ class Store:
         tmp.replace(p)
         fsync_dir(p.parent)
 
-    _transaction_zones = ("repo", "originals", "events", "audit", "intake", "derived", "secrets")
-
     def begin_transaction(self, operation):
         journal = self.root / ".transaction"
         journal.mkdir(mode=0o700)
-        for zone in self._transaction_zones:
-            source = self.root / zone
-            if source.exists():
-                shutil.copytree(source, journal / zone, ignore=shutil.ignore_patterns(".write.lock"))
-        for path in journal.rglob("*"):
-            if path.is_file():
-                with path.open("rb") as fh:
-                    os.fsync(fh.fileno())
-            elif path.is_dir():
-                fsync_dir(path)
-        (journal / "operation").write_bytes(canonical_json(operation))
-        with (journal / "operation").open("rb") as fh:
-            os.fsync(fh.fileno())
-        fsync_dir(journal)
+        self._transaction_entries = {}
+        self._journal_save("operation", canonical_json(operation))
         fsync_dir(self.root)
+
+    def _journal_save(self, name, data):
+        journal = self.root / ".transaction"
+        tmp = journal / (name + ".tmp")
+        tmp.write_bytes(data)
+        with tmp.open("rb") as fh:
+            os.fsync(fh.fileno())
+        tmp.replace(journal / name)
+        fsync_dir(journal)
+
+    def journal_path(self, path, *, append=False):
+        """Durable undo before mutation. Immutable originals register creation only."""
+        journal = self.root / ".transaction"
+        if not journal.exists():
+            return
+        relative = str(path.relative_to(self.root))
+        if relative in self._transaction_entries:
+            return
+        entry = {"path": relative, "exists": path.exists()}
+        if path.exists():
+            if path.is_relative_to(self.originals):
+                raise RuntimeError("immutable originals cannot be journalled for overwrite")
+            if append:
+                entry["size"] = path.stat().st_size
+            else:
+                backup = str(len(self._transaction_entries)) + ".undo"
+                self._journal_save(backup, path.read_bytes())
+                entry["backup"] = backup
+                entry["mode"] = path.stat().st_mode & 0o777
+        self._transaction_entries[relative] = entry
+        self._journal_save("entries", canonical_json(list(self._transaction_entries.values())))
+        self.events.invalidate_verification()
+        self.audit.invalidate_verification()
 
     def recover_transaction(self):
         journal = self.root / ".transaction"
         if not journal.exists():
             return
         if (journal / "operation").exists() and not (journal / "committed").exists():
-            # Idempotent recovery: keep the immutable undo snapshot until all zones are restored.
-            for zone in self._transaction_zones:
-                target, backup = self.root / zone, journal / zone
-                if zone == "secrets":
-                    for path in target.iterdir():
-                        if path.name != ".write.lock":
-                            path.unlink()
-                    if backup.exists():
-                        shutil.copytree(backup, target, dirs_exist_ok=True)
+            if any((journal / zone).is_dir() for zone in ("repo", "originals", "events", "audit", "intake", "derived", "secrets")):
+                raise KeelError(503, "keel_blocked", "legacy_transaction_recovery_required")
+            entries = json.loads((journal / "entries").read_bytes()) if (journal / "entries").exists() else []
+            for entry in reversed(entries):
+                path = self.root / entry["path"]
+                if not entry["exists"]:
+                    if path.is_dir():
+                        shutil.rmtree(path)
+                    else:
+                        path.unlink(missing_ok=True)
+                elif "size" in entry:
+                    with path.open("r+b") as fh:
+                        fh.truncate(entry["size"])
+                        fh.flush()
+                        os.fsync(fh.fileno())
                 else:
-                    if target.exists():
-                        shutil.rmtree(target)
-                    if backup.exists():
-                        shutil.copytree(backup, target)
+                    tmp = path.with_name(path.name + ".recover")
+                    tmp.write_bytes((journal / entry["backup"]).read_bytes())
+                    tmp.chmod(entry["mode"])
+                    with tmp.open("rb") as fh:
+                        os.fsync(fh.fileno())
+                    tmp.replace(path)
+                self.sync_parents(path)
             self._snapshots = {}
-            self.events._head = self.audit._head = None
-        self.flush_effects()
+            for log in (self.events, self.audit):
+                log._head = None
+                log._verified_files = {}
+                log._verified_records = []
+                log._verified_ids = set()
+                log._verified_head = GENESIS
+                log.invalidate_verification()
+        self._transaction_entries = {}
         shutil.rmtree(journal)
         fsync_dir(self.root)
 
+    def sync_parents(self, path):
+        # Persist newly created directory links too; absent parents after a crash
+        # need no undo, and must not prevent recovery of other entries.
+        for parent in path.parents:
+            if not parent.is_relative_to(self.root):
+                break
+            if parent.exists():
+                fsync_dir(parent)
+
     def flush_effects(self):
-        for zone in self._transaction_zones:
-            base = self.root / zone
-            if not base.exists():
-                continue
-            for path in base.rglob("*"):
-                if path.is_file() and path.name != ".write.lock":
-                    with path.open("rb") as fh:
+        for entry in self._transaction_entries.values():
+            path = self.root / entry["path"]
+            if path.is_dir():
+                paths = list(path.rglob("*")) + [path]
+            else:
+                paths = [path]
+            for changed in paths:
+                if changed.is_file():
+                    with changed.open("rb") as fh:
                         os.fsync(fh.fileno())
-                elif path.is_dir():
-                    fsync_dir(path)
-            fsync_dir(base)
+                elif changed.is_dir():
+                    fsync_dir(changed)
+            self.sync_parents(path)
         fsync_dir(self.root)
 
     def finish_transaction(self):
-        journal = self.root / ".transaction"
         self.flush_effects()
-        (journal / "committed").write_bytes(b"committed")
-        with (journal / "committed").open("rb") as fh:
-            os.fsync(fh.fileno())
-        fsync_dir(journal)
-        shutil.rmtree(journal)
-        fsync_dir(self.root)
+        self._journal_save("committed", b"committed")
+        self.recover_transaction()
 
     # ---- git
     def git(self, *args: str, input: bytes | None = None, env: dict | None = None) -> str:
         full_env = dict(os.environ, **(env or {}))
-        r = subprocess.run(["git", "--git-dir", str(self.repo), *args], input=input, capture_output=True,
+        r = subprocess.run(["git", "-c", "core.fsync=committed", "--git-dir", str(self.repo), *args], input=input, capture_output=True,
                            env=full_env)
         if r.returncode != 0:
             raise RuntimeError(f"git {args[0]} failed: {r.stderr.decode(errors='replace')}")
@@ -500,6 +601,9 @@ class Store:
         if self.signer.enabled:
             args.append("-S")
         sha = self.git(*args, env=env).strip()
+        self.journal_path(self.repo / "refs/heads/main")
+        self.journal_path(self.secrets / "own-commits", append=True)
+        self.journal_path(self.secrets / "trusted-head")
         self.git("update-ref", "refs/heads/main", sha)
         with open(self.secrets / "own-commits", "a") as fh:
             fh.write(sha + "\n")
@@ -513,12 +617,15 @@ class Store:
         if not refs:
             return []
         foreign = []
-        for line in self.git("rev-list", "--format=%H %G?", *refs).splitlines():
-            if line.startswith("commit "):
-                continue
-            sha, status = line.split()
-            if sha not in own or (self.signer.enabled and status != "G"):
+        commits = self.git("rev-list", *refs).splitlines()
+        for sha in commits:
+            if sha not in own:
                 foreign.append(sha)
+            elif self.signer.enabled:
+                if sha not in self._verified_commits:
+                    self._verified_commits[sha] = self.git("show", "-s", "--format=%G?", sha).strip() == "G"
+                if not self._verified_commits[sha]:
+                    foreign.append(sha)
         return foreign
 
     def quarantine_foreign_tip(self) -> list[str]:
@@ -547,8 +654,10 @@ class Store:
         sha = sha256_hex(data)
         p = self.original_path(sha)
         if not p.exists():
+            self.journal_path(p)
             p.parent.mkdir(parents=True, exist_ok=True)
             tmp = p.with_suffix(".tmp")
+            self.journal_path(tmp)
             tmp.write_bytes(data)
             with tmp.open("rb") as fh:
                 os.fsync(fh.fileno())
@@ -561,6 +670,7 @@ class Store:
         p = self.originals / "meta" / f"{meta['id']}.json"
         if p.exists():
             raise RuntimeError("original metadata is write-once")
+        self.journal_path(p)
         p.write_bytes(canonical_json(meta))
         os.chmod(p, 0o444)
 

@@ -212,12 +212,16 @@ Proposals, including proposed knowledge revisions, are stored under `proposals/`
 
 Every credential belongs to one principal: a **human** actor or an **agent runtime** of a registered agent definition. Governance operations — `accept`, `grants`, `credentials`, `exports`, authority transfer — are refused for agent runtimes, whatever their grant says. An agent may propose; a human accepts.
 
-Each governance operation also requires the matching decision right in `system/decision-rights.yaml`: `accept` a right over the target's collection or decision type, `grants` and `credentials` a grant-issuing right, `exports` an export right. A full export, or any export containing audit records, also requires the audit right (spec §32.3). Being human is necessary, not sufficient.
+Each governance operation also requires the matching decision right in `system/decision-rights.yaml`: `accept` a right over the target's collection or decision type, `grants` and agent `credentials` a grant-issuing right (human credential self-rotation is the exception in §4.2), `exports` an export right. A full export, or any export containing audit records, also requires the audit right (spec §32.3). Being human is necessary, not sufficient.
 
 ### 4.2 Credentials
 
 - Every person and every agent runtime has its **own credential**. There are no shared tokens and no entity-wide keys for consumers.
 - Day one: opaque, revocable bearer tokens, one per runtime, stored only as hashes on the Keel host and checked on every request, rotated on a schedule and whenever a machine changes hands. Short-lived tokens issued from a longer-lived device credential are *(triggered)* by the first non-founder consumer.
+- A human may rotate their own credential with `POST /v1/credentials` without a grant-issuing right. Issuance revokes every prior credential for that human; the new token is returned once and omitted from idempotency replays. A human cannot issue another human's credential.
+- Agent credential issuance also requires either ownership of the agent definition, or current governance membership with active personal grants covering every active grant of that agent, including operations, classes, sensitivity, expiry, output recipients and retention.
+- Human recovery uses `POST /v1/enrollments` by the authenticated subject, `POST /v1/enrollments/{id}/approve` by a distinct current governance member, then `POST /v1/enrollments/{id}/redeem` with the subject ID and private one-time `enrollment_code`. The code expires after 30 minutes; it is returned only to the subject, omitted from replay caches and never given to the approver. Redemption is unauthenticated, limited to five attempts per minute per source and code digest, and revokes prior subject credentials. Loss of all credentials requires audited host enrollment with operator identity verification.
+- Authentication failures are bounded per source address and presented-token digest, with aggregate incident writes at most once per five minutes. Valid credentials use their own per-credential budget and are unaffected by other callers' failures.
 - A missing, expired, revoked or unrecognized credential is rejected (`401`). It is never downgraded to anonymous access.
 - The contract is served only over TLS. The first instance is reachable only over a private network or with mutual TLS, and applies request-size and rate limits (`413`, `429`).
 - Consumer machines keep tokens in the operating system's keychain or a file readable only by the agent's user. A human's token is never placed in an agent's configuration and is stored where no agent runtime can read it — under a different operating-system user from the one agents run as, or as a hardware-bound key that requires the person's presence for each governance operation.
@@ -262,7 +266,10 @@ A small HTTP API. Every profile offers it unchanged; switching profile or host c
 | `POST /v1/accept` | human | `target_ref`, `target_revision`, `outcome` (`accepted`, `rejected`, `deferred`, `conflicted`), `reason` | the outcome |
 | `POST /v1/events` | human, agent | an observation event of an allowed client type | `recorded` |
 | `POST /v1/grants` · `DELETE /v1/grants/{id}` | human | grant per spec §15.6 | `issued` / `revoked` |
-| `POST /v1/credentials` · `DELETE /v1/credentials/{id}` | human | principal, runtime | `issued` / `revoked` |
+| `POST /v1/credentials` · `DELETE /v1/credentials/{id}` | human | principal, runtime; self-rotation / agent issuance per §4.2 | `issued` / `revoked` |
+| `POST /v1/enrollments` | human subject | no body fields; idempotency key | enrollment ID and one-time code |
+| `POST /v1/enrollments/{id}/approve` | distinct governance human | no body fields; idempotency key | approved enrollment, never its code |
+| `POST /v1/enrollments/{id}/redeem` | private code holder, unauthenticated | subject, enrollment_code; strict attempt limit | one-time credential; prior credentials revoked |
 | `POST /v1/exports` | human | `scope` (full or scoped), `purpose` | `produced` |
 | `POST /v1/intake-packages` | human, agent | package (§7) | `staged`, then the import report |
 
