@@ -6,7 +6,7 @@ Part of the [Entity Core](https://entitycore.org) open initiative.
 
 ## Status
 
-**Reference architecture v1.0 — draft.** No runnable distribution exists yet. This repository holds the [reference architecture](docs/reference-architecture.md): component roles, storage conventions, service contract v1 (draft), integrity checks, intake, operations and deployment model, implementing [EIOS spec v1.4](https://github.com/entity-core/eios/blob/main/spec/eios-1.0-master-documentation.md). The first proof instance will be built against it, and its evidence will revise it.
+**Reference architecture v1.0 — draft.** A first runnable contract service, v0 (the Minimum Viable Keel contract, implemented locally and tested, not deployed), is in [`service/`](service/README.md). This repository holds the [reference architecture](docs/reference-architecture.md): component roles, storage conventions, service contract v1 (draft), integrity checks, intake, operations and deployment model, implementing [EIOS spec v1.4](https://github.com/entity-core/eios/blob/main/spec/eios-1.0-master-documentation.md). The first proof instance will be built against it, and its evidence will revise it.
 
 ## What Keel will be
 

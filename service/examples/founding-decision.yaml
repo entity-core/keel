@@ -1,0 +1,89 @@
+# SPDX-License-Identifier: Apache-2.0
+# Example founding decision for `keel admin bootstrap --founding-decision <file>` (RA §4.3, spec §23.5).
+# A fictional two-founder entity. Replace every value; this file contains no secrets and must never contain any.
+founding_decision:
+  decided_at: 2026-11-21T10:00:00+02:00
+  approved_by: [act_founder_a, act_founder_b]     # the whole governance layer
+
+entity:
+  name: Example Entity
+  profile: self_hosted
+
+operational_owner: act_founder_a
+governance_layer: [act_founder_a, act_founder_b]
+
+actors:
+  - {id: act_founder_a, name: Founder A, principal_type: human, roles: [role_founders]}
+  - {id: act_founder_b, name: Founder B, principal_type: human, roles: [role_founders]}
+
+roles:
+  - id: role_founders
+    name: Founders
+    responsibilities: [strategy, acceptance of entity knowledge, access grants]
+
+decision_rights:
+  - {id: dr_accept, kind: accept, holders: [role_founders], scope: {collections: "*", decision_types: "*"}}
+  - {id: dr_grants, kind: grant_issue, holders: [role_founders]}
+  - {id: dr_system, kind: system, holders: [role_founders]}
+  - {id: dr_export, kind: export, holders: [role_founders], scope: {collections: "*"}}
+  - {id: dr_audit, kind: audit, holders: [act_founder_a]}
+
+circles:
+  - {id: circle_core, members: [act_founder_a, act_founder_b]}
+
+classification:
+  sensitivity_levels: [public, internal, confidential, restricted]
+  data_classes:
+    - {id: entity_foundation, description: purpose, strategy, stakeholders}
+    - {id: product_knowledge, description: product and service knowledge}
+    - {id: board_material, description: governance-layer material}
+    - {id: meeting_records, description: transcripts and meeting summaries}
+  client_event_types: [meeting_held, customer_feedback_received, market_signal_captured]
+
+collections:
+  - {id: col_foundation, data_class: entity_foundation, authoritative_source: entity_keel,
+     editing_authority: [role_founders], ownership_basis: entity, default_sensitivity: internal}
+  - {id: col_product, data_class: product_knowledge, authoritative_source: entity_keel,
+     editing_authority: [role_founders], ownership_basis: entity, default_sensitivity: internal}
+  - {id: col_board, data_class: board_material, authoritative_source: entity_keel,
+     editing_authority: [role_founders], ownership_basis: entity, default_sensitivity: confidential}
+  - {id: col_meetings, data_class: meeting_records, authoritative_source: entity_keel,
+     editing_authority: [role_founders], ownership_basis: entity, default_sensitivity: internal}
+
+agents:
+  - id: agt_research_a
+    owner: act_founder_a
+    purpose: research and drafting for Founder A
+    data_classes: [entity_foundation, product_knowledge]
+    processors: []
+    output_recipients: [internal_draft_review]
+    retention: delete_after_task
+
+grants:
+  - {actor: act_founder_a, granted_by: act_founder_a, purpose: founder_work,
+     data_classes: [entity_foundation, product_knowledge, board_material, meeting_records],
+     operations: [read, ingest, propose, record_event], max_sensitivity: restricted, expires_at: 2027-12-31}
+  - {actor: act_founder_b, granted_by: act_founder_b, purpose: founder_work,
+     data_classes: [entity_foundation, product_knowledge, board_material, meeting_records],
+     operations: [read, ingest, propose, record_event], max_sensitivity: restricted, expires_at: 2027-12-31}
+  - {actor: agt_research_a, granted_by: act_founder_a, purpose: prepare_drafts,
+     data_classes: [entity_foundation, product_knowledge], operations: [read, ingest, propose, record_event],
+     output_recipients: [internal_draft_review], retention: delete_after_task,
+     max_sensitivity: internal, expires_at: 2027-06-30}
+
+processors: []
+
+terms: |
+  # Data-use terms
+
+  Entity information is used only for the entity's own work, under explicit grants.
+  Agents recommend; authorized humans decide.
+
+retention:
+  audit_stream: {retain_days: 2555}
+
+audit_settings:
+  incident_record_types: [incident_candidate]
+
+grounding:
+  questions: []   # added after content is loaded, via propose + accept on keel://system/checks/grounding

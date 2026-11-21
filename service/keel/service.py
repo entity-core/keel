@@ -1,0 +1,1129 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Keel contract service core: authorization, writes with receipts, retrieval, governance (RA §4–§5).
+
+HTTP (api.py), the CLI and the checks are thin layers over this module.
+"""
+from __future__ import annotations
+
+import base64
+import json
+import secrets as pysecrets
+import time
+from collections import defaultdict, deque
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable
+
+import yaml
+
+from .config import Settings
+from .model import (DECISION_RIGHT_KINDS, GRANT_OPERATIONS, SYSTEM_DIRS, TEXT_FILES, Grant, SystemModel,
+                    grant_from_dict, system_path)
+from .search import bm25, excerpt
+from .storage import Store
+from .util import (KeelError, canonical_json, git_blob_sha, join_frontmatter, new_id, parse_ref, ref,
+                   sha256_hex, split_frontmatter, to_utc, utc_now)
+
+KEEL_VERSION = "0.1.0"
+API_VERSIONS = ["v1-draft"]
+EXPORT_FORMAT_VERSION = 1
+
+SERVER_CONTROLLED = ("status", "revision", "authority")
+GOVERNANCE_EVENT_TYPES = {
+    "item_accepted", "item_rejected", "item_deferred", "item_conflicted", "grant_issued", "grant_revoked",
+    "access_changed", "agent_definition_updated", "integration_definition_changed", "authority_transferred",
+    "intake_package_imported", "export_produced", "restore_rehearsed", "grounding_check_run", "incident_recorded",
+    "erasure_recorded", "decision_approved", "decision_rejected", "approval_granted", "approval_denied",
+    "item_received", "decision_proposed", "state_reverted", "policy_updated",
+}
+OUTCOMES = {"accepted": "item_accepted", "rejected": "item_rejected", "deferred": "item_deferred",
+            "conflicted": "item_conflicted"}
+TEXT_TYPES = ("text/", "application/json", "application/yaml", "application/x-yaml")
+FUNCTIONS = ["contract_service", "intake", "retrieval", "governance", "audit", "integrity_checks", "exports",
+             "intake_packages", "enrichment", "channel_agent"]
+
+# Credential-shaped material that intake quarantines (RA §3.1, §7.1). Deliberately simple.
+SECRET_PATTERNS = [
+    rb"-----BEGIN [A-Z ]*PRIVATE KEY-----", rb"\bAKIA[0-9A-Z]{16}\b", rb"\bgh[pousr]_[A-Za-z0-9]{30,}\b",
+    rb"\bxox[abpr]-[A-Za-z0-9-]{10,}\b", rb"\bsk-[A-Za-z0-9_\-]{20,}\b", rb"\bkeel_[A-Za-z0-9_\-]{30,}\b",
+    rb"(?i)\b(password|passwd|secret|api[_-]?key)\s*[:=]\s*\S{8,}",
+]
+
+
+def scan_for_secrets(data: bytes) -> bool:
+    import re
+
+    return any(re.search(p, data) for p in SECRET_PATTERNS)
+
+
+@dataclass
+class Principal:
+    credential_id: str
+    principal_type: str            # human | agent_runtime
+    actor_id: str | None = None
+    agent_definition: str | None = None
+    runtime_id: str | None = None
+    expires_at: str | None = None
+
+    @property
+    def subject(self) -> str:
+        """The grant holder: the human actor or the agent definition."""
+        return self.actor_id if self.principal_type == "human" else self.agent_definition
+
+    @property
+    def caller_id(self) -> str:
+        """Idempotency scope: the human actor or the specific runtime."""
+        return self.actor_id if self.principal_type == "human" else self.runtime_id
+
+    def actors(self, role: str) -> list[dict]:
+        if self.principal_type == "human":
+            return [{"actor_id": self.actor_id, "principal_type": "human", "role": role}]
+        return [{"agent_definition": self.agent_definition, "runtime": self.runtime_id,
+                 "principal_type": "agent_runtime", "role": role}]
+
+
+SERVICE_ACTOR = [{"actor_id": "keel_service", "principal_type": "service", "role": "recorder"}]
+
+
+class Service:
+    def __init__(self, settings: Settings):
+        self.settings = settings
+        self.store = Store(settings)
+        self._models: dict[str, SystemModel] = {}
+        self._auth_failures: deque[float] = deque()
+        self._rate: dict[str, deque[float]] = defaultdict(deque)
+        self._status_cache: tuple[str, dict] | None = None
+
+    # ================================================================== state
+    def model(self) -> SystemModel:
+        self.guard_repository()
+        head = self.store.trusted_head()
+        if head not in self._models:
+            self._models = {head: SystemModel(self.store.snapshot(head))}
+        return self._models[head]
+
+    def guard_repository(self) -> None:
+        """A commit the service did not make confers nothing and raises an incident at once (RA §3.1)."""
+        if not self.store.repo_exists() or self.store.branch_head() == self.store.trusted_head():
+            return
+        with self.store.write_lock():
+            foreign = self.store.quarantine_foreign_tip()
+            if foreign:
+                aid = self.audit("incident_candidate", None, incident_type="foreign_commit", commits=foreign)
+                self.emit("incident_recorded", None, None, incident_type="foreign_commit",
+                          audit_refs=[ref("system", f"audit/{aid}")], commits=foreign)
+
+    def bootstrapped(self) -> bool:
+        return (self.store.secrets / "bootstrap.done").exists()
+
+    # ================================================================== logs
+    def emit(self, event_type: str, p: Principal | None, rid: str | None, *, idem: str | None = None,
+             grant_id: str | None = None, sensitivity: str | None = None, collection: str | None = None,
+             related: list[str] | tuple = (), source: dict | None = None, source_original_time: str | None = None,
+             event_time: str | None = None, role: str = "requester", event_id: str | None = None,
+             **details) -> tuple[dict, bytes]:
+        now = utc_now()
+        ev = {
+            "event_id": event_id or new_id("ev"), "event_type": event_type,
+            "event_time": to_utc(event_time) or to_utc(source_original_time) or now,
+            "recorded_time": now, "source_original_time": source_original_time,
+            "source": source or {"source_type": "keel_contract", "source_ref": rid},
+            "actors": p.actors(role) if p else SERVICE_ACTOR,
+            "sensitivity": sensitivity, "collection": collection, "related_objects": list(related),
+            "idempotency_key": idem, "grant_id": grant_id, "processor": None, "request_id": rid, **details,
+        }
+        with self.store.write_lock():
+            _, line = self.store.events.append(ev)
+        return ev, line
+
+    def audit(self, record_type: str, p: Principal | None, **fields) -> str:
+        rec = {"audit_id": new_id("au"), "time": utc_now(), "record_type": record_type,
+               "actor_id": p.actor_id if p else None,
+               "agent_definition": p.agent_definition if p else None,
+               "runtime": p.runtime_id if p else None, **fields}
+        with self.store.write_lock():
+            self.store.audit.append(rec)
+        return rec["audit_id"]
+
+    def context_receipt(self, p: Principal, rid: str, purpose: str | None, items: list[dict],
+                        grants: list[str], transformations: list[str], operation: str) -> str:
+        """RA §5.5: recipient, grant, purpose, returned refs with hashes, transformations. No content."""
+        return self.audit("context_receipt", p, request_id=rid, operation=operation, purpose=purpose,
+                          recipient=p.caller_id, grant_ids=sorted(set(grants)),
+                          returned=[{"ref": i["ref"], "sha256": i["sha256"]} for i in items],
+                          transformations=transformations)
+
+    def incident(self, incident_type: str, p: Principal | None, rid: str | None, **details) -> None:
+        aid = self.audit("incident_candidate", p, incident_type=incident_type, request_id=rid, **details)
+        self.emit("incident_recorded", None, rid, incident_type=incident_type,
+                  audit_refs=[ref("system", f"audit/{aid}")])
+
+    @staticmethod
+    def receipt(event: dict, refs: list[str], state: str, readback: str, rid: str) -> dict:
+        return {"event_id": event["event_id"], "refs": refs, "state": state, "readback_sha256": readback,
+                "request_id": rid}
+
+    # ================================================================== auth
+    def authenticate(self, token: str | None, rid: str) -> Principal:
+        creds = self.store.secret_load("credentials.json", {})
+        h = sha256_hex(token.encode()) if token else None
+        rec = next((c for c in creds.values() if h and pysecrets.compare_digest(c["hash"], h)), None)
+        reason = None
+        if rec is None:
+            reason = "unrecognized" if token else "missing"
+        elif rec.get("revoked_at"):
+            reason = "revoked"
+        elif rec.get("expires_at") and to_utc(rec["expires_at"]) <= utc_now():
+            reason = "expired"
+        if reason:
+            self.audit("auth", None, outcome="refused", reason=reason, request_id=rid,
+                       credential_id=rec["id"] if rec else None)
+            self._count_auth_failure(rid)
+            raise KeelError(401, "unauthenticated", reason)
+        p = Principal(credential_id=rec["id"], principal_type=rec["principal_type"], actor_id=rec.get("actor_id"),
+                      agent_definition=rec.get("agent_definition"), runtime_id=rec.get("runtime_id"),
+                      expires_at=rec.get("expires_at"))
+        self._rate_limit(p)
+        return p
+
+    def _count_auth_failure(self, rid: str) -> None:
+        now = time.monotonic()
+        q = self._auth_failures
+        q.append(now)
+        while q and q[0] < now - 300:
+            q.popleft()
+        if len(q) == self.settings.auth_failure_incident_threshold:
+            self.incident("repeated_authentication_failure", None, rid, failures=len(q), window_seconds=300)
+
+    def _rate_limit(self, p: Principal) -> None:
+        now = time.monotonic()
+        q = self._rate[p.credential_id]
+        while q and q[0] < now - 60:
+            q.popleft()
+        if len(q) >= self.settings.rate_limit_per_minute:
+            raise KeelError(429, "rate_limited")
+        q.append(now)
+
+    # ================================================================== authorization helpers
+    def grants_for(self, m: SystemModel, p: Principal, op: str, grant_id: str | None = None,
+                   rid: str | None = None) -> list[Grant]:
+        held = m.grants_for(p.subject)
+        if grant_id:
+            g = m.grants.get(grant_id)
+            if g is None or g.actor != p.subject:
+                raise KeelError(403, "grant_not_held")
+            if g.state == "active" and g.expired():
+                self.incident("grant_used_after_expiry", p, rid, grant_id=g.id)
+            held = [g]
+        return [g for g in held if g.usable() and op in g.operations]
+
+    def covering_grant(self, m: SystemModel, grants: list[Grant], collection: str | None,
+                       sensitivity: str | None) -> Grant | None:
+        if collection is None:
+            return None
+        cls = m.collection_class(collection)
+        for g in grants:
+            if cls in g.data_classes and m.sensitivity_rank(sensitivity) <= m.sensitivity_rank(g.max_sensitivity):
+                return g
+        return None
+
+    def require_grant(self, m: SystemModel, p: Principal, op: str, collection: str, sensitivity: str,
+                      rid: str) -> Grant:
+        if collection not in m.collections:
+            raise KeelError(400, "unknown_collection")
+        if sensitivity not in m.sensitivity_levels:
+            raise KeelError(400, "unknown_sensitivity")
+        g = self.covering_grant(m, self.grants_for(m, p, op, rid=rid), collection, sensitivity)
+        if g is None:
+            raise KeelError(403, "outside_grant", f"no_{op}_grant")
+        return g
+
+    @staticmethod
+    def require_human(p: Principal, operation: str) -> None:
+        if p.principal_type != "human":
+            raise KeelError(422, "governance_requires_human", f"{operation}_refused_for_agent_runtime")
+
+    @staticmethod
+    def require_right(m: SystemModel, p: Principal, kind: str, **scope) -> None:
+        if not m.has_right(p.actor_id, kind, **scope):
+            raise KeelError(403, "decision_right_missing", f"{kind}_right_required")
+
+    def single_member_governance(self, m: SystemModel) -> bool:
+        return len(m.governance_layer) == 1
+
+    # ================================================================== idempotency
+    def idempotent(self, p: Principal, endpoint: str, key: str | None, body: bytes,
+                   fn: Callable[[], dict], redact: Callable[[dict], dict] | None = None) -> dict:
+        """RA §5.4: same key + same body → original receipt; same key + different body → 409."""
+        if not key:
+            raise KeelError(400, "idempotency_key_required")
+        index_key = sha256_hex(f"{p.caller_id}\n{endpoint}\n{key}".encode())
+        body_hash = sha256_hex(body)
+        with self.store.write_lock():
+            index = self.store.secret_load("idempotency.json", {})
+            if index_key in index:
+                entry = index[index_key]
+                if entry["body_sha256"] != body_hash:
+                    raise KeelError(409, "idempotency_key_reused", "different_body")
+                if entry["status"] >= 400:
+                    raise KeelError(entry["status"], entry["response"]["error"], entry["response"]["reason_code"],
+                                    **{k: v for k, v in entry["response"].items()
+                                       if k not in ("error", "reason_code", "request_id")})
+                return dict(entry["response"], replayed=True)
+            try:
+                response = fn()
+                status = 200
+                stored = redact(response) if redact else response
+            except KeelError as e:
+                if not e.extra.pop("_store", False):
+                    raise
+                status = e.status
+                stored = {"error": e.error, "reason_code": e.reason_code, **e.extra}
+                response = None
+                err = e
+            index[index_key] = {"body_sha256": body_hash, "status": status, "response": stored,
+                                "endpoint": endpoint, "time": utc_now()}
+            self.store.secret_save("idempotency.json", index)
+            if response is None:
+                raise err
+            return response
+
+    # ================================================================== status index (derived)
+    def status_index(self) -> dict[str, str]:
+        """Status of originals and other non-knowledge items, rebuilt from acceptance events (RA §3.7)."""
+        head = self.store.events.head()
+        if self._status_cache and self._status_cache[0] == head:
+            return self._status_cache[1]
+        idx: dict[str, str] = {}
+        rev = {e: o for o, e in OUTCOMES.items()}
+        for ev in self.store.events.records():
+            if ev["event_type"] in rev and ev.get("target_ref", "").startswith("keel://originals/"):
+                idx[ev["target_ref"]] = rev[ev["event_type"]]
+        (self.store.derived / "status-index.json").write_bytes(canonical_json(idx))
+        self._status_cache = (head, idx)
+        return idx
+
+    # ================================================================== items
+    def resolve(self, m: SystemModel, target: str) -> dict:
+        """Resolve a ref or id into an item description. Raises 404 for unknown."""
+        zone, ident = parse_ref(target)
+        if zone == "originals":
+            meta = self.store.original_meta(ident)
+            if meta is None:
+                raise KeelError(404, "not_found")
+            data = self.store.original_path(meta["sha256"]).read_bytes()
+            return {"kind": "original", "ref": ref("originals", ident), "id": ident, "meta": meta,
+                    "collection": meta["collection"], "sensitivity": meta["sensitivity"],
+                    "status": self.status_index().get(ref("originals", ident), "received"),
+                    "revision": meta["sha256"], "data": data, "sha256": meta["sha256"]}
+        if zone == "knowledge" and ident.startswith("ko_"):
+            ko = m.knowledge_objects().get(ident)
+            if ko is None:
+                raise KeelError(404, "not_found")
+            meta, body = ko
+            return {"kind": "knowledge", "ref": ref("knowledge", ident), "id": ident, "meta": meta,
+                    "collection": meta["collection"], "sensitivity": meta.get("sensitivity"),
+                    "status": meta["status"], "revision": meta["revision"], "body": body,
+                    "sha256": sha256_hex(body.encode())}
+        if zone == "knowledge" and ident.startswith("pr_"):
+            pr = m.proposals().get(ident)
+            if pr is None:
+                raise KeelError(404, "not_found")
+            meta, body = pr
+            return {"kind": "proposal", "ref": ref("knowledge", ident), "id": ident, "meta": meta,
+                    "collection": meta.get("collection"), "sensitivity": meta.get("sensitivity"),
+                    "status": meta["state"], "revision": meta.get("proposed_revision"), "body": body,
+                    "sha256": sha256_hex(body.encode())}
+        raise KeelError(404, "not_found")
+
+    def visible(self, m: SystemModel, p: Principal, item: dict, grants: list[Grant] | None = None) -> Grant | bool:
+        """The grant that makes the item visible, True for system proposals visible by role, or False."""
+        if item["kind"] == "proposal" and item["meta"]["kind"] == "system_change":
+            if item["meta"].get("author_subject") == p.subject:
+                return True
+            return p.principal_type == "human" and any(
+                m.rights_of(p.actor_id, k) for k in ("system", "grant_issue"))
+        grants = grants if grants is not None else self.grants_for(m, p, "read")
+        return self.covering_grant(m, grants, item["collection"], item["sensitivity"]) or False
+
+    def get_visible(self, m: SystemModel, p: Principal, target: str) -> tuple[dict, Grant | bool]:
+        try:
+            item = self.resolve(m, target)
+        except KeelError as e:
+            if e.status == 400:
+                raise KeelError(404, "not_found") from e
+            raise
+        g = self.visible(m, p, item)
+        if not g:
+            raise KeelError(404, "not_found")  # unknown or not visible: indistinguishable (RA §5.7)
+        return item, g
+
+    def item_view(self, item: dict, with_content: bool) -> dict:
+        meta = item["meta"]
+        view = {"ref": item["ref"], "id": item["id"], "kind": item["kind"], "collection": item["collection"],
+                "sensitivity": item["sensitivity"], "status": item["status"], "revision": item["revision"],
+                "sha256": item["sha256"]}
+        if item["kind"] == "original":
+            view.update(media_type=meta.get("media_type"), title=meta.get("title"), size=meta.get("size"),
+                        source=meta.get("source"), source_original_time=meta.get("source_original_time"),
+                        received_time=meta.get("received_time"), origin=meta.get("origin"))
+            if with_content:
+                if (meta.get("media_type") or "").startswith(TEXT_TYPES):
+                    view["content"] = item["data"].decode("utf-8", errors="replace")
+                else:
+                    view["content_base64"] = base64.b64encode(item["data"]).decode()
+        else:
+            view["metadata"] = {k: v for k, v in meta.items() if k not in ("id", "collection", "sensitivity")}
+            if with_content:
+                view["content"] = item["body"]
+        return view
+
+    def get_item(self, p: Principal, target: str, rid: str) -> dict:
+        m = self.model()
+        item, g = self.get_visible(m, p, target)
+        view = self.item_view(item, with_content=True)
+        view["authority"] = self.authority_of(m, item)
+        view["context_receipt_id"] = self.context_receipt(
+            p, rid, None, [item], [g.id] if isinstance(g, Grant) else [], ["none"], "items.get")
+        return view
+
+    def authority_of(self, m: SystemModel, item: dict) -> dict | None:
+        col = m.collections.get(item.get("collection") or "")
+        if not col:
+            return None
+        return {"collection": col["id"], "authoritative_source": col.get("authoritative_source"),
+                "editing_authority": col.get("editing_authority", []), "ownership_basis": col.get("ownership_basis")}
+
+    def all_items(self, m: SystemModel) -> list[dict]:
+        items = [self.resolve(m, f"keel://knowledge/{i}") for i in sorted(m.knowledge_objects())]
+        items += [self.resolve(m, f"keel://originals/{o['id']}") for o in self.store.all_original_meta()]
+        return items
+
+    def list_items(self, p: Principal, rid: str, collection: str | None, status: str | None,
+                   cursor: str | None, limit: int) -> dict:
+        m = self.model()
+        grants = self.grants_for(m, p, "read")
+        out, used = [], []
+        for item in self.all_items(m):
+            if collection and item["collection"] != collection:
+                continue
+            if status and item["status"] != status:
+                continue
+            g = self.visible(m, p, item, grants)
+            if g:
+                out.append(item)
+                used.append(g.id)
+        try:
+            start = int(base64.urlsafe_b64decode(cursor.encode()).decode()) if cursor else 0
+        except ValueError as exc:
+            raise KeelError(400, "invalid_request", "bad_cursor") from exc
+        page = out[start:start + limit]
+        nxt = base64.urlsafe_b64encode(str(start + limit).encode()).decode() if start + limit < len(out) else None
+        crid = self.context_receipt(p, rid, None, page, used, ["metadata_only"], "items.list")
+        return {"items": [self.item_view(i, with_content=False) for i in page], "next_cursor": nxt,
+                "context_receipt_id": crid, "request_id": rid}
+
+    # ================================================================== retrieve
+    def retrieval_healthy(self) -> bool:
+        health = json.loads((self.store.derived / "health.json").read_text()) \
+            if (self.store.derived / "health.json").exists() else {}
+        return health.get("retrieval", {}).get("healthy", True) is not False
+
+    def search(self, m: SystemModel, question: str, candidates: list[dict],
+               limit: int = 10) -> tuple[list[tuple[dict, float]], dict[str, str]]:
+        docs, by_ref = {}, {}
+        for item in candidates:
+            if item["kind"] == "knowledge":
+                if item["status"] != "accepted":
+                    continue
+                text = f"{item['meta'].get('title', '')}\n{item['meta'].get('summary', '')}\n{item['body']}"
+            elif item["kind"] == "original" and (item["meta"].get("media_type") or "").startswith(TEXT_TYPES):
+                text = f"{item['meta'].get('title') or ''}\n" + item["data"].decode("utf-8", errors="replace")
+            else:
+                continue
+            docs[item["ref"]] = text
+            by_ref[item["ref"]] = item
+        return [(by_ref[r], s) for r, s in bm25(question, docs, limit=limit)], docs
+
+    def retrieve(self, p: Principal, body: dict, rid: str) -> dict:
+        question, purpose = body.get("question"), body.get("purpose")
+        if not isinstance(question, str) or not question.strip() or not isinstance(purpose, str) or not purpose:
+            raise KeelError(400, "invalid_request", "question_and_purpose_required")
+        if p.principal_type == "agent_runtime" and not self.retrieval_healthy():
+            raise KeelError(503, "keel_blocked", "retrieval_unhealthy")
+        m = self.model()
+        grants = self.grants_for(m, p, "read", body.get("grant_id"), rid)
+        cap = body.get("max_sensitivity")
+        if cap is not None and cap not in m.sensitivity_levels:
+            raise KeelError(400, "unknown_sensitivity")
+        # The candidate set is fixed by the grants before ranking; nothing widens it (RA §5.5).
+        candidates, granted = [], {}
+        for item in self.all_items(m):
+            if cap is not None and m.sensitivity_rank(item["sensitivity"]) > m.sensitivity_rank(cap):
+                continue
+            g = self.visible(m, p, item, grants)
+            if g:
+                candidates.append(item)
+                granted[item["ref"]] = g.id
+        limit = body.get("limit", 10)
+        if not isinstance(limit, int) or not 1 <= limit <= 100:
+            raise KeelError(400, "invalid_request", "limit_out_of_range")
+        ranked, docs = self.search(m, question, candidates, limit)
+        open_revs = defaultdict(list)
+        for pid, (meta, _) in m.proposals().items():
+            if meta["kind"] == "knowledge_revision" and meta["state"] in ("open", "deferred"):
+                open_revs[meta["target_ref"]].append(ref("knowledge", pid))
+        results = []
+        for item, score in ranked:
+            meta = item["meta"]
+            results.append({
+                "ref": item["ref"], "status": item["status"], "revision": item["revision"],
+                "excerpt": excerpt(docs[item["ref"]], question), "score": round(score, 4),
+                "source_refs": list(meta.get("related_sources", [])) if item["kind"] == "knowledge" else [],
+                "sensitivity": item["sensitivity"],
+                "origin": "internal" if item["kind"] == "knowledge" else meta.get("origin", "external_untrusted"),
+                "open_proposals": open_revs.get(item["ref"], []),
+            })
+        crid = self.context_receipt(p, rid, purpose, [i for i, _ in ranked], [granted[i["ref"]] for i, _ in ranked],
+                                    ["excerpted"], "retrieve")
+        return {"results": results, "sensitivity": m.most_restrictive([r["sensitivity"] for r in results]),
+                "context_receipt_id": crid, "request_id": rid}
+
+    # ================================================================== ingest
+    def ingest(self, p: Principal, body: dict, rid: str, idem: str, *, staged_from: str | None = None) -> dict:
+        m = self.model()
+        collection = body.get("collection")
+        sensitivity = body.get("sensitivity") or m.collections.get(collection or "", {}).get(
+            "default_sensitivity", "internal")
+        g = self.require_grant(m, p, "ingest", collection, sensitivity, rid)
+        encoding = body.get("item_encoding", "json")
+        if "item" not in body:
+            raise KeelError(400, "invalid_request", "item_required")
+        item = body["item"]
+        if encoding == "base64":
+            try:
+                data = base64.b64decode(item, validate=True)
+            except Exception as exc:
+                raise KeelError(400, "invalid_request", "bad_base64") from exc
+            media_type = body.get("media_type", "application/octet-stream")
+        elif encoding == "utf8":
+            if not isinstance(item, str):
+                raise KeelError(400, "invalid_request", "utf8_item_must_be_string")
+            data = item.encode()
+            media_type = body.get("media_type", "text/plain; charset=utf-8")
+        elif encoding == "json":
+            data = canonical_json(item)
+            media_type = "application/json"
+        else:
+            raise KeelError(400, "invalid_request", "unknown_item_encoding")
+        source = body.get("source") or {}
+        if not isinstance(source, dict):
+            raise KeelError(400, "invalid_request", "source_must_be_object")
+        if scan_for_secrets(data):
+            self._quarantine(data, {"collection": collection, "request_id": rid, "reason": "credential_material"})
+            self.audit("incident_candidate", p, incident_type="credential_material_in_ingest", request_id=rid)
+            raise KeelError(422, "refused_by_policy", "credential_material_quarantined")
+        with self.store.write_lock():
+            sha, stored = self.store.put_original(data)
+            oid = new_id("or")
+            meta = {"id": oid, "sha256": sha, "size": len(data), "media_type": media_type, "collection": collection,
+                    "sensitivity": sensitivity, "title": body.get("title"), "source": source,
+                    "source_original_time": body.get("source_original_time"), "received_time": utc_now(),
+                    "origin": "internal" if source.get("trust") == "internal" else "external_untrusted",
+                    "received_by": p.actors("submitter"), "intake_package": staged_from}
+            self.store.put_original_meta(meta)
+            r = ref("originals", oid)
+            ev, _ = self.emit("item_received", p, rid, idem=idem, grant_id=g.id, sensitivity=sensitivity,
+                              collection=collection, related=[r], source={"source_type": source.get("source_type",
+                              "contract_ingest"), "source_ref": source.get("source_ref")},
+                              source_original_time=body.get("source_original_time"), target_ref=r, sha256=sha)
+        return self.receipt(ev, [r], "received_preserved", sha256_hex(stored), rid)
+
+    def _quarantine(self, data: bytes, info: dict) -> str:
+        qid = new_id("qr")
+        d = self.store.intake / "quarantine"
+        d.mkdir(exist_ok=True)
+        (d / qid).write_bytes(data)
+        (d / f"{qid}.json").write_text(json.dumps(info))
+        return qid
+
+    # ================================================================== knowledge
+    @staticmethod
+    def _reject_server_fields(fields: dict, current: dict | None = None) -> None:
+        keys = SERVER_CONTROLLED + (("id", "collection") if current is not None else ())
+        for k in keys:
+            if k in fields and (current is None or fields[k] != current.get(k)):
+                raise KeelError(422, "server_controlled_field", f"{k}_is_server_controlled")
+
+    def _split_content(self, body: dict, current: dict | None) -> tuple[dict, str]:
+        content = body.get("content")
+        if not isinstance(content, str):
+            raise KeelError(400, "invalid_request", "content_required")
+        self._reject_server_fields(body, current if current is not None else None)
+        fm, text = split_frontmatter(content)
+        meta = dict(body.get("metadata") or {})
+        meta.update(fm)
+        self._reject_server_fields(meta, current)
+        return meta, text
+
+    def knowledge_create(self, p: Principal, body: dict, rid: str, idem: str) -> dict:
+        m = self.model()
+        self._reject_server_fields(body)
+        meta, text = self._split_content(body, None)
+        for k in ("id", "collection"):
+            if k in meta:
+                raise KeelError(422, "server_controlled_field", f"{k}_is_server_controlled")
+        collection = body.get("collection")
+        sensitivity = body.get("sensitivity") or meta.pop("sensitivity", None) or m.collections.get(
+            collection or "", {}).get("default_sensitivity", "internal")
+        meta.pop("sensitivity", None)
+        g = self.require_grant(m, p, "propose", collection, sensitivity, rid)
+        if body.get("title"):
+            meta["title"] = body["title"]
+        ko, pr = new_id("ko"), new_id("pr")
+        return self._write_knowledge_proposal(p, rid, idem, g, pr, "knowledge_new", ref("knowledge", ko),
+                                              collection, sensitivity, None, meta, text, "open")
+
+    def knowledge_update(self, p: Principal, ko_id: str, body: dict, rid: str, idem: str) -> dict:
+        m = self.model()
+        item, _ = self.get_visible(m, p, f"keel://knowledge/{ko_id}")
+        if item["kind"] != "knowledge":
+            raise KeelError(404, "not_found")
+        base = body.get("base_revision")
+        if not isinstance(base, str):
+            raise KeelError(400, "invalid_request", "base_revision_required")
+        meta, text = self._split_content({k: v for k, v in body.items() if k != "base_revision"}, item["meta"])
+        for k in SERVER_CONTROLLED + ("id", "collection"):
+            meta.pop(k, None)
+        sensitivity = meta.pop("sensitivity", None) or item["sensitivity"]
+        g = self.require_grant(m, p, "propose", item["collection"], sensitivity, rid)
+        merged = {k: v for k, v in item["meta"].items() if k not in SERVER_CONTROLLED + ("id", "collection",
+                  "sensitivity", "accepted_event", "accepted_by")}
+        merged.update(meta)
+        stale = base != item["revision"]
+        return self._write_knowledge_proposal(p, rid, idem, g, new_id("pr"), "knowledge_revision", item["ref"],
+                                              item["collection"], sensitivity, base, merged, text,
+                                              "conflicted" if stale else "open", current_revision=item["revision"])
+
+    def _write_knowledge_proposal(self, p, rid, idem, g, pr, kind, target_ref, collection, sensitivity, base,
+                                  meta, text, state, current_revision=None) -> dict:
+        body_bytes = text.encode()
+        pmeta = {"id": pr, "kind": kind, "target_ref": target_ref, "collection": collection,
+                 "sensitivity": sensitivity, "base_revision": base, "proposed_revision": git_blob_sha(body_bytes),
+                 "state": state, "author": p.actors("author"), "author_subject": p.subject, "created": utc_now(),
+                 "object_metadata": meta}
+        if state == "conflicted":
+            pmeta["conflict"] = {"current_revision": current_revision, "detected": utc_now()}
+        path = f"proposals/{pr}.md"
+        with self.store.write_lock():
+            head = self.store.commit({path: join_frontmatter(pmeta, text).encode()},
+                                     f"{kind} {pr} for {target_ref} ({state})\n\nrequest {rid}")
+            stored = split_frontmatter(self.store.snapshot(head)[path].decode())[1].encode()
+            pref = ref("knowledge", pr)
+            etype = "item_conflicted" if state == "conflicted" else "item_received"
+            ev, _ = self.emit(etype, p, rid, idem=idem, grant_id=g.id, sensitivity=sensitivity,
+                              collection=collection, related=[target_ref, pref], target_ref=pref, commit=head)
+        rec = self.receipt(ev, [target_ref, pref], "proposed", sha256_hex(stored), rid)
+        if state == "conflicted":
+            raise KeelError(409, "conflict", "stale_base_revision", _store=True, refs=rec["refs"],
+                            event_id=ev["event_id"], current_revision=current_revision,
+                            readback_sha256=rec["readback_sha256"])
+        return rec
+
+    # ================================================================== propose
+    def propose(self, p: Principal, body: dict, rid: str, idem: str) -> dict:
+        m = self.model()
+        target, decision = body.get("target_ref"), body.get("decision")
+        if bool(target) == bool(decision):
+            raise KeelError(400, "invalid_request", "target_ref_xor_decision")
+        pr = new_id("pr")
+        pmeta = {"id": pr, "state": "open", "author": p.actors("author"), "author_subject": p.subject,
+                 "created": utc_now(), "rationale": body.get("rationale"),
+                 "evidence_refs": list(body.get("evidence_refs", [])), "request": body}
+        grant_id, sensitivity, collection, text = None, None, None, ""
+        if decision:
+            if not isinstance(decision, dict) or not decision.get("decision_type"):
+                raise KeelError(400, "invalid_request", "decision_type_required")
+            collection = body.get("collection")
+            sensitivity = body.get("sensitivity") or "internal"
+            grant_id = self.require_grant(m, p, "propose", collection, sensitivity, rid).id
+            pmeta.update(kind="decision", target_ref=None, decision=decision, collection=collection,
+                         sensitivity=sensitivity, proposed_revision=sha256_hex(canonical_json(decision)))
+        elif target.startswith("keel://system/"):
+            sys_id = target.removeprefix("keel://system/")
+            path = system_path(sys_id)
+            if path is None or sys_id in ("keel", "founding-decision"):
+                raise KeelError(400, "invalid_request", "unknown_or_immutable_system_target")
+            content = body.get("content")
+            if path.endswith(".md"):
+                if not isinstance(content, str):
+                    raise KeelError(400, "invalid_request", "text_content_required")
+                new = content.encode()
+            else:
+                if not isinstance(content, dict):
+                    raise KeelError(400, "invalid_request", "object_content_required")
+                new = yaml.safe_dump(content, sort_keys=False, allow_unicode=True).encode()
+            text = new.decode()
+            current = m.files.get(path)
+            pmeta.update(kind="system_change", target_ref=target, system_path=path, collection=None,
+                         sensitivity="internal", base_revision=git_blob_sha(current) if current is not None else None,
+                         proposed_revision=git_blob_sha(new), active=False)
+        else:
+            item, _ = self.get_visible(m, p, target)
+            if item["kind"] == "proposal":
+                raise KeelError(400, "invalid_request", "cannot_propose_on_proposal")
+            grant_id = self.require_grant(m, p, "propose", item["collection"], item["sensitivity"], rid).id
+            collection, sensitivity = item["collection"], item["sensitivity"]
+            pmeta.update(kind="item_acceptance", target_ref=item["ref"], collection=collection,
+                         sensitivity=sensitivity, proposed_revision=item["revision"])
+        path = f"proposals/{pr}.md"
+        with self.store.write_lock():
+            head = self.store.commit({path: join_frontmatter(pmeta, text).encode()},
+                                     f"proposal {pr} ({pmeta['kind']})\n\nrequest {rid}")
+            stored = split_frontmatter(self.store.snapshot(head)[path].decode())[0]["request"]
+            pref = ref("knowledge", pr)
+            ev, _ = self.emit("decision_proposed", p, rid, idem=idem, grant_id=grant_id, sensitivity=sensitivity,
+                              collection=collection, related=[x for x in (pref, pmeta.get("target_ref")) if x],
+                              target_ref=pref, commit=head)
+        return self.receipt(ev, [pref], "proposed", sha256_hex(canonical_json(stored)), rid)
+
+    def list_proposals(self, p: Principal, rid: str, state: str | None) -> dict:
+        m = self.model()
+        grants = self.grants_for(m, p, "read")
+        out, used, listed = [], [], []
+        for pid in sorted(m.proposals()):
+            item = self.resolve(m, f"keel://knowledge/{pid}")
+            if state and item["status"] != state:
+                continue
+            g = self.visible(m, p, item, grants)
+            if not g:
+                continue
+            meta = item["meta"]
+            out.append({"ref": item["ref"], "kind": meta["kind"], "state": meta["state"],
+                        "target_ref": meta.get("target_ref"), "collection": meta.get("collection"),
+                        "base_revision": meta.get("base_revision"), "proposed_revision": meta.get("proposed_revision"),
+                        "author": meta.get("author"), "created": meta.get("created"),
+                        "rationale": meta.get("rationale"), "conflict": meta.get("conflict")})
+            if isinstance(g, Grant):
+                used.append(g.id)
+            listed.append({"ref": item["ref"], "sha256": sha256_hex(m.files[f"proposals/{pid}.md"])})
+        crid = self.context_receipt(p, rid, None, listed, used, ["metadata_only"], "proposals.list")
+        return {"proposals": out, "context_receipt_id": crid, "request_id": rid}
+
+    # ================================================================== accept
+    def accept(self, p: Principal, body: dict, rid: str, idem: str) -> dict:
+        self.require_human(p, "accept")
+        m = self.model()
+        target, revision, outcome = body.get("target_ref"), body.get("target_revision"), body.get("outcome")
+        if outcome not in OUTCOMES or not isinstance(target, str) or not isinstance(revision, str):
+            raise KeelError(400, "invalid_request", "target_ref_revision_outcome_required")
+        item, _ = self.get_visible(m, p, target)
+        if item["kind"] == "knowledge":
+            raise KeelError(400, "invalid_request", "accept_targets_a_proposal_or_original")
+        if item["kind"] == "original":
+            self.require_right(m, p, "accept", collection=item["collection"])
+            if revision != item["revision"]:
+                raise KeelError(409, "conflict", "revision_mismatch")
+            ev, line = self.emit(OUTCOMES[outcome], p, rid, idem=idem, role="approver",
+                                 sensitivity=item["sensitivity"], collection=item["collection"],
+                                 related=[item["ref"]], target_ref=item["ref"], target_revision=revision,
+                                 reason=body.get("reason"), request=body)
+            return self.receipt(ev, [item["ref"]], outcome, self._readback_request(line), rid)
+        meta = item["meta"]
+        if meta["state"] not in ("open", "deferred"):
+            raise KeelError(409, "conflict", "proposal_closed")
+        if revision != meta.get("proposed_revision"):
+            raise KeelError(409, "conflict", "revision_mismatch")
+        handler = {"knowledge_new": self._accept_knowledge, "knowledge_revision": self._accept_knowledge,
+                   "system_change": self._accept_system, "item_acceptance": self._accept_item,
+                   "decision": self._accept_decision}[meta["kind"]]
+        return handler(m, p, item, outcome, body, rid, idem)
+
+    @staticmethod
+    def _readback_request(line: bytes) -> str:
+        return sha256_hex(canonical_json(json.loads(line)["request"]))
+
+    def _close_proposal(self, item: dict, outcome: str, p: Principal, ev_id: str, extra: dict | None = None) -> tuple[str, bytes]:
+        meta = dict(item["meta"], state=outcome, decided_by=p.actor_id, decided_at=utc_now(), decision_event=ev_id,
+                    **(extra or {}))
+        return f"proposals/{item['id']}.md", join_frontmatter(meta, item["body"]).encode()
+
+    def _conflict(self, m, p, item, body, rid, idem, reason: str, current_revision: str | None):
+        """Acceptance found a stale base: keep the proposal as conflicted and answer 409."""
+        ev_id = new_id("ev")
+        path, data = self._close_proposal(item, "conflicted", p, ev_id,
+                                          {"conflict": {"current_revision": current_revision, "detected": utc_now()}})
+        head = self.store.commit({path: data}, f"proposal {item['id']} conflicted\n\nrequest {rid}")
+        ev, _ = self.emit("item_conflicted", p, rid, idem=idem, role="approver", collection=item["collection"],
+                          sensitivity=item["sensitivity"], related=[item["ref"]], target_ref=item["ref"],
+                          request=body, commit=head, reason=reason, decision_event_id=ev_id)
+        raise KeelError(409, "conflict", reason, _store=True, refs=[item["ref"]], event_id=ev["event_id"],
+                        current_revision=current_revision)
+
+    def _accept_knowledge(self, m, p, item, outcome, body, rid, idem) -> dict:
+        meta = item["meta"]
+        self.require_right(m, p, "accept", collection=meta["collection"])
+        target_ref = meta["target_ref"]
+        ko_id = parse_ref(target_ref)[1]
+        current = m.knowledge_objects().get(ko_id)
+        with self.store.write_lock():
+            if meta["kind"] == "knowledge_revision" and outcome == "accepted":
+                if current is None or current[0]["revision"] != meta["base_revision"]:
+                    self._conflict(m, p, item, body, rid, idem, "stale_base_revision",
+                                   current[0]["revision"] if current else None)
+            ev_id = new_id("ev")
+            changes = dict([self._close_proposal(item, outcome, p, ev_id)])
+            if outcome == "accepted":
+                ko_meta = {"id": ko_id, "collection": meta["collection"], "sensitivity": meta["sensitivity"],
+                           **meta.get("object_metadata", {}), "status": "accepted",
+                           "revision": meta["proposed_revision"], "accepted_event": ev_id,
+                           "accepted_by": p.actor_id, "accepted_from": item["ref"]}
+                changes[f"knowledge/{ko_id}.md"] = join_frontmatter(ko_meta, item["body"]).encode()
+            head = self.store.commit(changes, f"{outcome} {item['id']} -> {target_ref}\n\nrequest {rid}")
+            ev, line = self._emit_with_id(ev_id, OUTCOMES[outcome], p, rid, idem=idem, role="approver",
+                                          collection=meta["collection"], sensitivity=meta["sensitivity"],
+                                          related=[target_ref, item["ref"]], target_ref=target_ref,
+                                          proposal_ref=item["ref"], target_revision=meta["proposed_revision"],
+                                          reason=body.get("reason"), request=body, commit=head)
+        return self.receipt(ev, [target_ref, item["ref"]], outcome, self._readback_request(line), rid)
+
+    def _emit_with_id(self, ev_id: str, *args, **kwargs) -> tuple[dict, bytes]:
+        """Acceptance names its event in the commit, so the id is minted before the event is written."""
+        return self.emit(*args, event_id=ev_id, **kwargs)
+
+    def _accept_item(self, m, p, item, outcome, body, rid, idem) -> dict:
+        meta = item["meta"]
+        self.require_right(m, p, "accept", collection=meta["collection"])
+        with self.store.write_lock():
+            ev_id = new_id("ev")
+            path, data = self._close_proposal(item, outcome, p, ev_id)
+            head = self.store.commit({path: data}, f"{outcome} {item['id']}\n\nrequest {rid}")
+            ev, line = self._emit_with_id(ev_id, OUTCOMES[outcome], p, rid, idem=idem, role="approver",
+                                          collection=meta["collection"], sensitivity=meta["sensitivity"],
+                                          related=[meta["target_ref"], item["ref"]], target_ref=meta["target_ref"],
+                                          target_revision=meta["proposed_revision"], proposal_ref=item["ref"],
+                                          reason=body.get("reason"), request=body, commit=head)
+        return self.receipt(ev, [meta["target_ref"], item["ref"]], outcome, self._readback_request(line), rid)
+
+    def _accept_decision(self, m, p, item, outcome, body, rid, idem) -> dict:
+        meta = item["meta"]
+        self.require_right(m, p, "accept", collection=meta["collection"],
+                           decision_type=meta["decision"]["decision_type"])
+        etype = {"accepted": "decision_approved", "rejected": "decision_rejected"}.get(outcome, OUTCOMES[outcome])
+        with self.store.write_lock():
+            ev_id = new_id("ev")
+            path, data = self._close_proposal(item, outcome, p, ev_id)
+            head = self.store.commit({path: data}, f"decision {item['id']} {outcome}\n\nrequest {rid}")
+            ev, line = self._emit_with_id(ev_id, etype, p, rid, idem=idem, role="approver",
+                                          collection=meta["collection"], sensitivity=meta["sensitivity"],
+                                          related=[item["ref"]], target_ref=item["ref"], decision=meta["decision"],
+                                          approval={"approval_required": True, "approval_status": outcome},
+                                          reason=body.get("reason"), request=body, commit=head)
+        return self.receipt(ev, [item["ref"]], outcome, self._readback_request(line), rid)
+
+    def _accept_system(self, m, p, item, outcome, body, rid, idem) -> dict:
+        meta = item["meta"]
+        sys_id = meta["target_ref"].removeprefix("keel://system/")
+        kind, _, ident = sys_id.partition("/")
+        is_grant = kind == "grant"
+        self.require_right(m, p, "grant_issue" if is_grant else "system")
+        path = meta["system_path"]
+        new = item["body"].encode()
+        changes: dict[str, bytes | None] = {}
+        extra_events: list[tuple[str, dict]] = []
+        if outcome == "accepted":
+            current = m.files.get(path)
+            if (git_blob_sha(current) if current is not None else None) != meta.get("base_revision"):
+                with self.store.write_lock():
+                    self._conflict(m, p, item, body, rid, idem, "stale_base_revision",
+                                   git_blob_sha(current) if current is not None else None)
+            changes[path] = new
+            if not path.endswith(".md"):
+                content = yaml.safe_load(new) or {}
+                self._validate_system_change(m, p, sys_id, kind, ident, content, changes, extra_events)
+            trial = dict(m.files, **{k: v for k, v in changes.items() if v is not None})
+            try:
+                SystemModel(trial)
+            except Exception as exc:
+                raise KeelError(422, "refused_by_policy", "system_definition_invalid") from exc
+        etype = {"agent": "agent_definition_updated", "grant": "access_changed"}.get(kind, "decision_approved")
+        if outcome != "accepted":
+            etype = OUTCOMES[outcome]
+        with self.store.write_lock():
+            ev_id = new_id("ev")
+            ppath, pdata = self._close_proposal(item, outcome, p, ev_id)
+            changes[ppath] = pdata
+            head = self.store.commit(changes, f"system change {sys_id} {outcome} ({item['id']})\n\nrequest {rid}")
+            ev, line = self._emit_with_id(ev_id, etype, p, rid, idem=idem, role="approver", related=[meta["target_ref"],
+                                          item["ref"]], target_ref=meta["target_ref"], proposal_ref=item["ref"],
+                                          target_revision=meta["proposed_revision"], reason=body.get("reason"),
+                                          request=body, commit=head)
+            for et, fields in extra_events:
+                self.emit(et, p, rid, role="approver", commit=head, **fields)
+        return self.receipt(ev, [meta["target_ref"], item["ref"]], outcome, self._readback_request(line), rid)
+
+    def _validate_system_change(self, m, p, sys_id, kind, ident, content, changes, extra_events) -> None:
+        multi = not self.single_member_governance(m)
+        me = p.actor_id
+        if kind == "grant":
+            if content.get("id") != ident or not content.get("actor"):
+                raise KeelError(400, "invalid_request", "grant_id_and_actor_required")
+            g = grant_from_dict(content)
+            grantee_owner = m.agents.get(g.actor, {}).get("owner")
+            if multi and me in (g.actor, grantee_owner):
+                raise KeelError(422, "refused_by_policy", "self_approval_refused")
+            if g.state == "active":
+                self._check_grant_within_issuer(m, p, g)
+            existed = ident in m.grants
+            extra_events.append(("grant_issued", {"target_ref": ref("system", f"grant/{ident}"),
+                                                  "reactivated": existed}))
+        elif kind == "agent":
+            if content.get("id") != ident:
+                raise KeelError(400, "invalid_request", "agent_id_mismatch")
+            unknown = [x for x in content.get("processors", []) if x not in m.processors]
+            if unknown:
+                raise KeelError(422, "refused_by_policy", "processor_not_permitted")
+            old = m.agents.get(ident)
+            material = ("data_classes", "processors", "output_recipients", "retention")
+            if old and any(old.get(k) != content.get(k) for k in material):
+                for g in m.grants_for(ident):
+                    if g.state == "active":
+                        changes[f"system/grants/{g.id}.yaml"] = yaml.safe_dump(
+                            dict(g.raw, state="suspended", suspended_reason="material_integration_change"),
+                            sort_keys=False).encode()
+                        extra_events.append(("access_changed", {"target_ref": ref("system", f"grant/{g.id}"),
+                                                                "change": "suspended"}))
+        elif kind == "actor" and ident == me and multi:
+            if set(content.get("roles", [])) - m.actor_roles(me):
+                raise KeelError(422, "refused_by_policy", "self_approval_refused")
+        elif sys_id == "decision-rights" and multi:
+            trial = SystemModel(dict(m.files, **{"system/decision-rights.yaml": changes["system/decision-rights.yaml"]}))
+            for k in DECISION_RIGHT_KINDS:
+                if len(trial.rights_of(me, k)) > len(m.rights_of(me, k)):
+                    raise KeelError(422, "refused_by_policy", "self_approval_refused")
+            if set(trial.governance_layer) != set(m.governance_layer) and me not in m.governance_layer:
+                raise KeelError(422, "refused_by_policy", "governance_change_requires_member")
+
+    # ================================================================== events
+    def record_event(self, p: Principal, body: dict, rid: str, idem: str) -> dict:
+        m = self.model()
+        etype = body.get("event_type")
+        if etype in GOVERNANCE_EVENT_TYPES or etype not in m.client_event_types:
+            raise KeelError(422, "refused_by_policy", "event_type_not_allowed_for_clients")
+        collection = body.get("collection")
+        sensitivity = body.get("sensitivity") or "internal"
+        g = self.require_grant(m, p, "record_event", collection, sensitivity, rid)
+        source = body.get("source") if isinstance(body.get("source"), dict) else {"source_type": "client_observation"}
+        ev, line = self.emit(etype, p, rid, idem=idem, grant_id=g.id, sensitivity=sensitivity, collection=collection,
+                             related=body.get("related_objects", []), source=source,
+                             source_original_time=body.get("source_original_time"),
+                             event_time=body.get("event_time"), summary=body.get("summary"), payload=body)
+        return self.receipt(ev, [ref("events", ev["event_id"])], "recorded",
+                            sha256_hex(canonical_json(json.loads(line)["payload"])), rid)
+
+    # ================================================================== grants
+    def _check_grant_within_issuer(self, m: SystemModel, p: Principal, g: Grant) -> None:
+        """RA §4.4: a grant never exceeds the issuer's own rights (one issuer grant must cover it)."""
+        for own in m.grants_for(p.actor_id):
+            if not own.usable():
+                continue
+            if not set(g.data_classes) <= set(own.data_classes) or not set(g.operations) <= set(own.operations):
+                continue
+            if m.sensitivity_rank(g.max_sensitivity) > m.sensitivity_rank(own.max_sensitivity):
+                continue
+            if own.expires_at and (not g.expires_at or to_utc(_iso(g.expires_at)) > to_utc(_iso(own.expires_at))):
+                continue
+            return
+        raise KeelError(403, "outside_grant", "grant_exceeds_issuer")
+
+    def grant_issue(self, p: Principal, body: dict, rid: str, idem: str) -> dict:
+        self.require_human(p, "grants")
+        m = self.model()
+        self.require_right(m, p, "grant_issue")
+        for k in ("id", "granted_by", "state", "issued_at"):
+            if k in body:
+                raise KeelError(422, "server_controlled_field", f"{k}_is_server_controlled")
+        actor = body.get("actor")
+        if actor not in m.actors and actor not in m.agents:
+            raise KeelError(400, "invalid_request", "unknown_actor")
+        ops, classes = body.get("operations") or [], body.get("data_classes") or []
+        if not ops or set(ops) - GRANT_OPERATIONS or not classes or set(classes) - m.data_classes:
+            raise KeelError(400, "invalid_request", "invalid_operations_or_data_classes")
+        max_s = body.get("max_sensitivity", "internal")
+        if max_s not in m.sensitivity_levels or not body.get("purpose"):
+            raise KeelError(400, "invalid_request", "purpose_and_known_sensitivity_required")
+        agent = m.agents.get(actor)
+        if agent and agent.get("state", "active") != "active":
+            raise KeelError(422, "refused_by_policy", "agent_definition_inactive")
+        if actor == p.actor_id or (agent and agent.get("owner") == p.actor_id):
+            if not self.single_member_governance(m):
+                raise KeelError(422, "refused_by_policy", "self_grant_requires_second_governance_member")
+        gid = new_id("gr")
+        record = {"id": gid, "actor": actor, "granted_by": p.actor_id, "purpose": body["purpose"],
+                  "data_classes": classes, "operations": ops, "max_sensitivity": max_s,
+                  "output_recipients": body.get("output_recipients", []), "retention": body.get("retention"),
+                  "expires_at": body.get("expires_at"), "state": "active", "issued_at": utc_now()}
+        g = grant_from_dict(record)
+        if g.expires_at:
+            to_utc(_iso(g.expires_at))
+        self._check_grant_within_issuer(m, p, g)
+        gref = ref("system", f"grant/{gid}")
+        with self.store.write_lock():
+            head = self.store.commit({f"system/grants/{gid}.yaml": yaml.safe_dump(record, sort_keys=False).encode()},
+                                     f"grant {gid} issued to {actor}\n\nrequest {rid}")
+            ev, line = self.emit("grant_issued", p, rid, idem=idem, role="issuer", related=[gref], target_ref=gref,
+                                 request=body, commit=head)
+            self.emit("access_changed", p, rid, role="issuer", related=[gref], target_ref=gref, change="grant_issued",
+                      cause_event_id=ev["event_id"])
+        return self.receipt(ev, [gref], "issued", self._readback_request(line), rid)
+
+    def grant_revoke(self, p: Principal, gid: str, rid: str, idem: str) -> dict:
+        self.require_human(p, "grants")
+        m = self.model()
+        self.require_right(m, p, "grant_issue")
+        g = m.grants.get(gid)
+        if g is None:
+            raise KeelError(404, "not_found")
+        if g.state == "revoked":
+            raise KeelError(409, "conflict", "already_revoked")
+        record = dict(g.raw, state="revoked", revoked_at=utc_now(), revoked_by=p.actor_id)
+        gref = ref("system", f"grant/{gid}")
+        with self.store.write_lock():
+            head = self.store.commit({f"system/grants/{gid}.yaml": yaml.safe_dump(record, sort_keys=False).encode()},
+                                     f"grant {gid} revoked\n\nrequest {rid}")
+            ev, line = self.emit("grant_revoked", p, rid, idem=idem, role="revoker", related=[gref], target_ref=gref,
+                                 request={"grant_id": gid}, commit=head)
+            self.emit("access_changed", p, rid, role="revoker", related=[gref], target_ref=gref,
+                      change="grant_revoked", cause_event_id=ev["event_id"])
+        return self.receipt(ev, [gref], "revoked", self._readback_request(line), rid)
+
+    # ================================================================== credentials
+    def issue_credential(self, principal: str, m: SystemModel, *, expires_at: str | None = None,
+                         label: str | None = None) -> tuple[dict, str]:
+        """Create a credential record (hash only) and return (record, token). Caller holds the lock."""
+        token = "keel_" + pysecrets.token_urlsafe(32)
+        cid = new_id("cr")
+        if m.is_human(principal):
+            rec = {"id": cid, "principal_type": "human", "actor_id": principal}
+        elif principal in m.agents:
+            rec = {"id": cid, "principal_type": "agent_runtime", "agent_definition": principal,
+                   "runtime_id": new_id("rt")}
+        else:
+            raise KeelError(400, "invalid_request", "unknown_principal")
+        rec.update(hash=sha256_hex(token.encode()), created=utc_now(), expires_at=expires_at, label=label,
+                   revoked_at=None)
+        creds = self.store.secret_load("credentials.json", {})
+        creds[cid] = rec
+        self.store.secret_save("credentials.json", creds)
+        return rec, token
+
+    def credential_issue(self, p: Principal, body: dict, rid: str, idem: str) -> dict:
+        self.require_human(p, "credentials")
+        m = self.model()
+        self.require_right(m, p, "grant_issue")
+        principal = body.get("principal")
+        agent = m.agents.get(principal or "")
+        if agent and agent.get("state", "active") != "active":
+            raise KeelError(422, "refused_by_policy", "agent_definition_inactive")
+        if body.get("expires_at"):
+            to_utc(body["expires_at"])
+        with self.store.write_lock():
+            rec, token = self.issue_credential(principal, m, expires_at=body.get("expires_at"),
+                                               label=body.get("runtime"))
+            cref = ref("system", f"credential/{rec['id']}")
+            ev, line = self.emit("access_changed", p, rid, idem=idem, role="issuer", related=[cref], target_ref=cref,
+                                 change="credential_issued", principal=principal, runtime=rec.get("runtime_id"),
+                                 request=body)
+        out = self.receipt(ev, [cref], "issued", self._readback_request(line), rid)
+        out["credential"] = {"id": rec["id"], "token": token, "principal_type": rec["principal_type"],
+                             "runtime_id": rec.get("runtime_id"), "expires_at": rec.get("expires_at")}
+        return out
+
+    def credential_revoke(self, p: Principal | None, cid: str, rid: str, idem: str | None,
+                          break_glass: dict | None = None) -> dict:
+        if p is not None:
+            self.require_human(p, "credentials")
+            self.require_right(self.model(), p, "grant_issue")
+        with self.store.write_lock():
+            creds = self.store.secret_load("credentials.json", {})
+            rec = creds.get(cid)
+            if rec is None:
+                raise KeelError(404, "not_found")
+            if rec.get("revoked_at"):
+                raise KeelError(409, "conflict", "already_revoked")
+            rec["revoked_at"] = utc_now()
+            self.store.secret_save("credentials.json", creds)
+            cref = ref("system", f"credential/{cid}")
+            ev, line = self.emit("access_changed", p, rid, idem=idem, role="revoker", related=[cref], target_ref=cref,
+                                 change="credential_revoked", request={"credential_id": cid},
+                                 break_glass=break_glass)
+        return self.receipt(ev, [cref], "revoked", self._readback_request(line), rid)
+
+    # ================================================================== discovery / identity / status
+    @staticmethod
+    def well_known() -> dict:
+        return {"keel_version": KEEL_VERSION, "api_versions": API_VERSIONS,
+                "export_format_version": EXPORT_FORMAT_VERSION,
+                "functions": ["ingest", "retrieve", "items", "knowledge", "propose", "proposals", "accept", "events",
+                              "grants", "credentials", "exports", "intake-packages"],
+                "endpoints": {"whoami": "/v1/whoami", "status": "/v1/status", "ingest": "/v1/ingest",
+                              "retrieve": "/v1/retrieve", "items": "/v1/items", "knowledge": "/v1/knowledge",
+                              "propose": "/v1/propose", "proposals": "/v1/proposals", "accept": "/v1/accept",
+                              "events": "/v1/events", "grants": "/v1/grants", "credentials": "/v1/credentials",
+                              "exports": "/v1/exports", "intake_packages": "/v1/intake-packages"}}
+
+    def whoami(self, p: Principal) -> dict:
+        m = self.model()
+        return {"principal_type": p.principal_type, "actor_id": p.actor_id, "agent_definition": p.agent_definition,
+                "runtime_id": p.runtime_id, "credential_id": p.credential_id, "credential_expires_at": p.expires_at,
+                "entity_id": m.keel.get("entity_id"),
+                "grants": [{"id": g.id, "purpose": g.purpose, "data_classes": g.data_classes,
+                            "operations": g.operations, "max_sensitivity": g.max_sensitivity,
+                            "expires_at": g.expires_at, "state": "expired" if g.state == "active" and g.expired()
+                            else g.state} for g in m.grants_for(p.subject)]}
+
+    def status(self, p: Principal) -> dict:
+        m = self.model()
+        health_path = self.store.derived / "health.json"
+        health = json.loads(health_path.read_text()) if health_path.exists() else {}
+        human = p.principal_type == "human"
+        any_grant = bool([g for g in m.grants_for(p.subject) if g.usable()])
+        authorized = {
+            "contract_service": True, "intake": any_grant, "retrieval": any_grant, "intake_packages": any_grant,
+            "governance": human and bool(m.rights_of(p.actor_id, "accept") or m.rights_of(p.actor_id, "system")),
+            "audit": human and bool(m.rights_of(p.actor_id, "audit")),
+            "integrity_checks": False, "exports": human and bool(m.rights_of(p.actor_id, "export")),
+            "enrichment": False, "channel_agent": False,
+        }
+        implemented = {f: f not in ("enrichment", "channel_agent") for f in FUNCTIONS}
+        now = time.time()
+        out = {}
+        for f in FUNCTIONS:
+            h = health.get(f)
+            if h is None:
+                healthy = "unknown" if implemented[f] and f in ("retrieval", "audit", "integrity_checks") else (
+                    True if implemented[f] else "unknown")
+                checked = None
+            else:
+                age = now - h.get("checked_epoch", 0)
+                healthy = ("unknown" if h["healthy"] is None else h["healthy"]) if age < 26 * 3600 else "stale"
+                checked = h.get("checked_at")
+            out[f] = {"implemented": implemented[f], "installed": implemented[f], "enabled": implemented[f],
+                      "authorized": authorized[f], "reachable": implemented[f], "healthy": healthy,
+                      "last_checked": checked}
+        return {"functions": out, "signing": "enabled" if self.store.signer.enabled else "disabled_unsigned",
+                "time": utc_now()}
+
+    def set_health(self, function: str, healthy: bool | None, detail: Any = None) -> None:
+        path = self.store.derived / "health.json"
+        with self.store.write_lock():
+            health = json.loads(path.read_text()) if path.exists() else {}
+            health[function] = {"healthy": healthy, "checked_at": utc_now(), "checked_epoch": time.time(),
+                                "detail": detail}
+            path.write_text(json.dumps(health, indent=1))
+
+
+def _iso(value: Any) -> str:
+    s = str(value)
+    return s + "T00:00:00+00:00" if len(s) == 10 else s
+

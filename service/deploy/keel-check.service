@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: Apache-2.0
+# Daily integrity checks (RA §6) and chain-head anchoring. Install with keel-check.timer.
+[Unit]
+Description=Keel integrity checks and chain-head anchoring
+
+[Service]
+Type=oneshot
+User=keel
+Group=keel
+EnvironmentFile=/etc/keel/keel.env
+Environment=HOME=/var/lib/keel
+ExecStart=/opt/keel/service/.venv/bin/keel admin anchor-chains
+ExecStart=/opt/keel/service/.venv/bin/keel check all
+UMask=0077
