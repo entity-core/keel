@@ -6,7 +6,7 @@ Part of the [Entity Core](https://entitycore.org) open initiative.
 
 ## Status
 
-**Reference architecture — seed draft.** No runnable distribution exists yet. This repository currently holds the [reference architecture](docs/reference-architecture.md), which precedes any implementation work. The architecture is being derived from the [EIOS 1.0 specification](https://github.com/entity-core/eios/blob/main/spec/eios-1.0-master-documentation.md) and from validated experiments on the PIOS (personal) side.
+**Reference architecture v1.0 — draft.** No runnable distribution exists yet. This repository holds the [reference architecture](docs/reference-architecture.md): component roles, storage conventions, service contract v1 (draft), integrity checks, intake, operations and deployment model, implementing [EIOS spec v1.4](https://github.com/entity-core/eios/blob/main/spec/eios-1.0-master-documentation.md). The first proof instance will be built against it, and its evidence will revise it.
 
 ## What Keel will be
 
@@ -19,7 +19,7 @@ The service interface is provider-neutral before it is implementation-specific: 
 
 ## Documents
 
-- [Reference architecture](docs/reference-architecture.md) — layers, agent topology, communication, meeting connectivity, intake surfaces, deployment model, Minimum Viable Keel
+- [Reference architecture](docs/reference-architecture.md) — component roles, storage conventions, principals and bootstrap, service contract v1 (draft), integrity checks, intake and authority transition, exports, operations, communication layer, deployment model, Minimum Viable Keel, roadmap
 
 ## License
 

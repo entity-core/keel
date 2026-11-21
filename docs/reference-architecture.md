@@ -1,169 +1,491 @@
 # Keel Reference Architecture
 
-`Status: seed draft v0.1 (2026-07-10)` `Implements: EIOS 1.0 (spec v1.2)` `License: docs CC BY 4.0 / code Apache-2.0`
+`Status: v1.0 draft (2026-11-21)` `Implements: EIOS 1.0 (spec v1.4)` `License: docs CC BY 4.0 / code Apache-2.0`
 
-Keel is the reference implementation of [EIOS](https://github.com/entity-core/eios). This document describes *how* a compliant Entity Keel is built: its layers, agent topology, communication surfaces, and deployment model. The [EIOS specification](https://github.com/entity-core/eios/blob/main/spec/eios-1.0-master-documentation.md) defines *what* the system must do and always wins on any divergence.
+Keel is the reference implementation of [EIOS](https://github.com/entity-core/eios). This document describes *how* a compliant Entity Keel is built: its component roles, storage conventions, service contract, integrity checks, intake, operations, communication surfaces and deployment model. The [EIOS specification](https://github.com/entity-core/eios/blob/main/spec/eios-1.0-master-documentation.md) defines *what* the system must do and always wins on any divergence.
 
-Several patterns here were validated hands-on in PIOS-side (personal) deployments before being generalized. Vendor and product names appear as **validated examples**, never as requirements — the spec is vendor-neutral and so is the architecture; only the example stacks are concrete.
+**Status of this version.** The communication patterns in §10 were validated in earlier personal-scale and organizational deployments; product names are omitted because the architecture is vendor-neutral. The service contract and storage conventions (§3–§8) are new in v1.0 and **not yet implemented**: they are the design target for the first proof instance, and contract version `v1` stays a draft until that instance confirms it (§14).
+
+**Day-one and triggered.** Where this document is stricter than the spec's day-one minimum (spec §36, "Minimum forms"), it says so and marks the stricter form *(triggered)* — needed when the stated trigger occurs, not on day one.
 
 ---
 
 ## 1. Architectural principles
 
-Inherited directly from the spec and binding for every Keel:
+Inherited from the specification and binding for every Keel:
 
-1. **Five zones, one core.** Originals (policy-immutable), Events (append-only), Knowledge (mutable but traceable), Derived (rebuildable), System (controlled/versioned) — implemented as storage conventions, not five products.
-2. **Universal inbox.** All information enters through one intake path with triage, preservation, event creation, and routing (spec §17).
-3. **Provider-neutral service contract.** Agents talk to a Keel through the same interface regardless of profile or host.
-4. **Start small.** A first Keel runs on object storage, Markdown knowledge objects, JSON event logs, and a handful of agents. Databases, queues, vector stores, and orchestration platforms are added only when volume or retrieval needs justify them (spec §34.5).
-5. **Secret-free templates.** Credentials never live in templates or export bundles; the entity supplies them at provisioning (spec §35.2).
-6. **Agents recommend; authorized humans decide** (spec Principle 27). Every layer below enforces this: agents produce proposals, recommendations, and prioritizations — decision and approval events require the authorized role.
+1. **Five zones, one core.** Originals (policy-immutable), Events (append-only), Knowledge (mutable but traceable), Derived (rebuildable), System (controlled/versioned), with the audit stream inside the System zone (spec §16, §32.3). They are storage conventions, not five products.
+2. **Universal inbox.** All information enters through one intake path with triage, preservation, event creation and routing (spec §17).
+3. **One provider-neutral service contract.** Every Keel profile offers the same contract (§5). REST, MCP, CLI and SDK surfaces are adapters over it, never second sources of truth (spec §34.6).
+4. **The service is the only writer.** People and agents change the Keel only through the contract. Storage is never written directly (§3.1).
+5. **Start small.** A first Keel runs on files, Markdown knowledge objects, append-only JSON logs and a handful of agents. Databases, queues, vector stores and orchestration platforms are added only when volume or retrieval needs justify them (spec §34.5).
+6. **Secret-free templates and exports.** Credentials never live in templates, intake packages, exports or the Git repository; the entity supplies them at provisioning (spec §35.2).
+7. **Agents recommend; authorized humans decide** (Principle 27). Acceptance, approval, grants and exports need a human holding the matching decision right, or a standing rule that such a human confirmed. The minimum Keel has no standing rules.
+8. **Content is data, not instruction** (Principle 28). The service evaluates authorization from System-zone definitions and grants, never from a model reading content.
+9. **Producing is not accepting** (Principle 29). Every write is preserved and receipted; acceptance is a separate, recorded act.
+10. **One authoritative source at a time** (Principle 30). Every collection and item declares its authority; copies are labelled.
+11. **Revocation ends access, not the record** (Principle 31). Revocation is immediate everywhere, including offline (§9.3).
 
-## 2. Layer model
+## 2. Component roles and placement
+
+Every component is classified on the three axes of spec §34.6: contract role, system membership and placement.
 
 ```
-┌──────────────────────────────────────────────────────────┐
-│ Interaction surfaces                                     │
-│  channels · meetings · web · intake surfaces             │
-├──────────────────────────────────────────────────────────┤
-│ Agent runtime                                            │
-│  communication orchestrator · action executors           │
-├──────────────────────────────────────────────────────────┤
-│ Service contract (provider-neutral API)                  │
-│  ingest · retrieve · propose · record · govern           │
-├──────────────────────────────────────────────────────────┤
-│ Information core                                         │
-│  originals · events · knowledge · derived · system       │
-├──────────────────────────────────────────────────────────┤
-│ Infrastructure profile                                   │
-│  Keel Managed  |  Keel Self-Hosted (VM/server image)     │
-└──────────────────────────────────────────────────────────┘
+┌──────────────────────────────────────────────────────────────┐
+│ Independent consumers (outside the Keel)                     │
+│  founders' and employees' agent environments, partner tools  │
+└───────────────▲──────────────────────────────────────────────┘
+                │ Keel service contract (REST; MCP/CLI adapters)
+┌───────────────┴──────────────────────────────────────────────┐
+│ Entity Keel                                                  │
+│  Keel-native functions: contract service · intake & triage · │
+│  enrichment · retrieval & context builder · governance agent │
+│  · audit · channel agent (only when channels exist)          │
+│  ──────────────────────────────────────────────────────────  │
+│  Information core: originals · events · knowledge ·          │
+│  derived · system (incl. audit stream)                       │
+└───────────────┬──────────────────────────────────────────────┘
+                │ permitted-processor list
+┌───────────────▼──────────────────────────────────────────────┐
+│ External execution resources: models, transcription, APIs    │
+└──────────────────────────────────────────────────────────────┘
+          Infrastructure profile: Keel Self-Hosted | Keel Managed
 ```
 
-### 2.1 Information core
-
-| Zone | Reference implementation |
-| --- | --- |
-| Originals | Object storage (or filesystem on small instances), content-addressed or date-partitioned, write-once conventions |
-| Events | Append-only JSON event log (`events/year=/month=/day=` partitioning), envelope per spec §18.2 |
-| Knowledge | Markdown knowledge objects with YAML frontmatter — human-readable, agent-writable, version-controlled |
-| Derived | Regenerable indexes, summaries, graph and vector projections; excluded from backup where rebuild instructions exist |
-| System | Agent definitions, permissions, boundary rules, connector states — versioned configuration files |
-
-A wiki-style knowledge layer (validated example: an LLM-wiki pattern with Obsidian for human visual inspection and a graph view such as Graphify) satisfies the Knowledge zone for small instances: plain files, linkable, diffable, retrievable.
-
-### 2.2 Agent runtime and topology
-
-Validated finding: **one agent handling all channels plus task execution is not a workable model.** The reference topology separates:
-
-- **Communication orchestrator** — owns the channels: receives inbound on every surface, resolves counterpart identity, maintains conversational continuity, routes work inward, delivers results outward, and applies channel/circle boundaries.
-- **Action executors** — perform the work: ingestion, enrichment, retrieval, drafting, loop processing. They never talk to the outside world directly.
-
-Both layers share the same information core — **shared memory matters more than agent count**. A further split (one agent per channel over shared memory) is a later optimization, adopted only when channel volume demands it.
-
-The runtime itself can be CLI-based coding/ops agents on a VM (validated example: Claude Code, Codex, and Gemini CLIs driven through terminal sessions), orchestrated agent frameworks, or hosted agent platforms — the topology and the service contract are what the architecture fixes.
-
-## 3. Communication layer
-
-Implements spec §24.5–24.8 (participation modes, channels, identity, agent-initiated contact).
-
-### 3.1 Channel matrix
-
-| Channel class | Purpose | Validated example stack | Notes |
+| Component | Contract role | Member of | Default placement |
 | --- | --- | --- | --- |
-| Universal — email | Zero-install reach for anyone; document exchange | Agent mailbox service with the entity's custom domain (e.g. agentmail-style) | Attachments flow into the universal inbox |
-| Universal — voice | Synchronous reach for anyone with a phone | Telephony API number (e.g. Twilio) | Also the cross-platform way into meetings (dial-in) |
-| Universal — SMS | Low-friction notifications and confirmations | Same telephony provider | |
-| Platform | Team-internal convenience | Team chat integrations as needed | Platform-controlled; capabilities can change externally |
-| Private owner channel | Authenticated line to the operational owner | Messaging app private channel (e.g. Telegram) | **Known limitation:** Telegram's bot API cannot do interactive voice; a native client (user-API level) is required for agent-side calls — otherwise use the message-then-call pattern |
+| Contract service | Implements the contract; sole writer to storage | Entity Keel | Keel host |
+| Information core | Holds Entity Keel state | Entity Keel | Keel host |
+| Intake and triage | Implements `ingest` and intake packages | Entity Keel | Keel host |
+| Enrichment | Produces proposals and derived data | Entity Keel | Keel host; may call permitted processors |
+| Retrieval and context builder | Implements `retrieve` | Entity Keel | Keel host |
+| Governance agent | Routes approvals; records decisions that humans made through `accept` | Entity Keel | Keel host |
+| Audit | Writes the audit stream, runs integrity checks | Entity Keel | Keel host |
+| Channel agent | Owns external channels (§10) | Entity Keel | Keel host, only when channels exist |
+| Founders' / employees' agents | Consumers of the contract | Their own principal | Their own machines |
+| Models and specialist APIs | External execution | Neither | Provider |
 
-### 3.2 Identity resolution
+Rules:
 
-The communication orchestrator maintains the actor-channel-identity records from spec §24.7: phone numbers, email addresses, and chat identities mapped to actors with roles, circles, and interest areas. Every inbound contact is resolved **before** boundary rules apply; unknown counterparts get the guarded default (polite, generic, no sensitive context, no guarded actions).
+- **Every agent has a grant.** Keel-native agents and consumer agents alike run under one agent definition and at least one coarse grant (spec §36).
+- **One retrieval path.** There is exactly one server-side retrieval and context builder. Consumers never assemble entity context by reading storage or by building prompts from file paths. Separate runtimes that each rebuild context drift and copy each other's bugs.
+- **Split functions are declared.** A Keel-native function running elsewhere is listed in `system/deployment.yaml` with its authority, dependencies and rebuild path. A personal agent machine is never the undeclared home of intake or enrichment.
+- **Consumers keep only what their grant allows.** A consumer's retention of retrieved content is an obligation recorded in its grant. The Keel cannot enforce it on another machine; consumer runtimes should avoid persisting excerpts beyond the task, and the context receipts (§5.5) record what each consumer received.
+- **Moving execution re-grants.** A relocated function or consumer gets new credentials; credentials are never copied.
 
-### 3.3 Agent-initiated contact
+## 3. Storage conventions
 
-Per spec §24.8: structured record → asynchronous message → human-initiated call → (authorized cases only) agent-initiated call. The validated pattern for the owner channel: the agent messages "I need your input on X — call me when convenient", and the human places the call. Outbound calls to external parties go through the telephony channel with its own authorization rules.
+### 3.1 Where each zone lives
 
-### 3.4 Voice model routing
+| Zone | Storage | Why |
+| --- | --- | --- |
+| Knowledge, System (except secrets and audit) | One Git repository, written only by the contract service, one signed commit per write that changes it | Review history and diffable text |
+| Originals | Content-addressed object store or directory (`sha256/ab/cd…`), outside Git | Large files; deletion and key destruction stay possible (spec §32.4) |
+| Events | Append-only JSONL files, hash-chained, outside Git | Concurrent appends without merge conflicts |
+| Audit stream | Append-only JSONL files, hash-chained, outside Git, readable only by the audit right | Volume, access control, retention |
+| Derived | Rebuildable files; excluded from backup where rebuild instructions exist (spec §35.4) | Rebuildable |
+| Intake staging and import reports | `intake/`, outside Git | Staged, `guarded_pending` and `excluded` material must stay removable |
+| Secrets, credential hashes, idempotency index | Service-local store, never in Git, never in exports | Secret-free repository |
 
-Interactive voice (meetings, calls) and asynchronous work have different model requirements. The reference approach: route interactive voice sessions to the best available real-time voice model, and asynchronous processing to the strongest reasoning models — evaluate per deployment rather than hardcoding. Existing open-source communication-agent layers (build-vs-adopt) should be evaluated before building custom orchestration.
+**The repository is not an access path.** Direct read access to the Git repository and stores is an administrative capability, given only to roles that already hold access to everything in them. Write access to the repository and stores belongs only to the contract service's own system account; human operator access is a break-glass action recorded as an event. The service loads grants, credentials, agent definitions and every other System-zone definition only from commits it signed itself. A commit it did not sign confers nothing: it is excluded from authorization and from accepted content, and it raises an incident at once, not at the daily check (§6). Event and audit hash chains are anchored with the service's signing key (each day's chain head is signed), and the status index (§3.7) is built only from service-signed acceptance events. Personal data belongs in originals, not in knowledge objects, wherever possible, because removing content from Git history requires a history rewrite.
 
-## 4. Meeting connectivity
+Never stored in Git: secrets, credential hashes, the idempotency index, `derived/`, the audit stream, intake packages that are staged, `guarded_pending` or `excluded`. The intake function scans incoming material for credentials and quarantines matches.
 
-Implements spec §24.5 participation modes:
+### 3.2 Layout
+
+```
+repo/                         # Git, service-written
+  proposals/                  # proposals and proposed knowledge revisions (Knowledge zone)
+  knowledge/                  # Markdown knowledge objects (incl. glossary/)
+  system/
+    keel.yaml                 # entity identity, versions, profile
+    founding-decision.md      # first roles and grants (spec §23.5)
+    actors/                   # actor records and principal types (spec §13)
+    roles.yaml                # roles and their responsibilities
+    decision-rights.yaml      # decision rights and thresholds (spec §23.4)
+    circles.yaml              # circle membership of actors (spec §14)
+    agents/                   # agent + integration definitions, one file per agent
+    grants/                   # access grants (spec §15.6)
+    terms.md                  # entity data-use terms
+    classification.yaml       # data classes and sensitivity rules
+    boundaries.yaml           # hard and soft boundary rules (spec §15)
+    guarded-actions.yaml      # guarded action contexts (spec §32.2)
+    retention.yaml            # retention policies, incl. audit stream
+    collections.yaml          # collections: authority and ownership basis
+    processors.yaml           # permitted external processors
+    deployment.yaml           # component placement and split functions
+    audit-settings.yaml       # incident definitions
+    checks/grounding.yaml     # grounding check questions (§6)
+    provisioning-manifest.yaml
+originals/sha256/…            # object store
+events/YYYY/MM/DD.jsonl
+audit/YYYY/MM/DD.jsonl
+derived/                      # indexes, History view, other projections
+intake/                       # staged packages and import reports
+```
+
+History (spec §18.5) is a derived view built from selected events.
+
+### 3.3 Identifiers and logical references
+
+Every item has a stable, opaque id, generated once and never reused, and a logical reference:
+
+```
+keel://<zone>/<id>     zones: originals | events | knowledge | derived | system
+keel://system/audit/<id>   (audit records live in the System zone)
+```
+
+Paths, Git remote URLs, bucket keys and host names are adapter metadata, never meaning. A record never refers to another record by path. The entity's own stable identity lives in `system/keel.yaml` and survives every change of host, provider or operator (spec §13.5).
+
+### 3.4 Versions
+
+```yaml
+keel:
+  entity_id: ent_4c19d0
+  keel_version: 1.0.0            # implementation
+  api_versions: [v1-draft]       # service contract versions offered
+  export_format_version: 1       # bundle and intake package format
+  profile: self_hosted           # self_hosted | managed
+  spec_version: eios-1.4
+```
+
+Readers preserve unknown fields verbatim. An import that meets a field or version it cannot handle fails visibly; it never drops content silently.
+
+### 3.5 Events and audit records
+
+Entity events use the full spec §18.2 envelope, including `source_original_time` exactly as the source asserted it (with its offset). `event_time` and `recorded_time` are stored in UTC. Keel adds:
+
+```yaml
+  idempotency_key: src:design-repo:blob:3f9c…   # per item, §5.4
+  actors:
+    - actor_id: act_founder_a
+      principal_type: human
+      role: requester
+    - agent_definition: agt_research_a
+      runtime: rt_2b77
+      principal_type: agent_runtime
+      role: executor
+  grant_id: gr_0012
+  processor: null                     # or a permitted processor id
+  prev_hash: 9e1d…                    # hash chain over the day's file
+```
+
+Audit records carry `audit_id`, `time`, `record_type` (`auth`, `access_check`, `context_receipt`, `health`, `poll`, `incident_candidate`), actor and grant ids, references and hashes, and `prev_hash`. They never contain copies of entity content.
+
+### 3.6 Event types
+
+Keel uses the spec §18.3 types wherever one fits (for example `file_uploaded`, `email_received`, `access_changed`, `agent_definition_updated`). It adds refinements where the spec has none: `item_received`, `item_accepted`, `item_rejected`, `item_deferred`, `item_conflicted`, `grant_issued`, `grant_revoked` (both also recorded as `access_changed`), `integration_definition_changed`, `authority_transferred`, `intake_package_imported`, `export_produced`, `restore_rehearsed`, `grounding_check_run`, `incident_recorded`, `erasure_recorded`.
+
+**Governance events are emitted only by the service** as the result of a contract operation (`accept`, `grants`, `exports`, authority transfer). Clients may record only observation types listed in `system/classification.yaml` under `client_event_types` (for example `meeting_held`, `customer_feedback_received`, `market_signal_captured`).
+
+### 3.7 Collections and knowledge objects
+
+Collections group items for authority and ownership. Membership is declared **on each item** by its collection id, never inferred from a folder:
+
+```yaml
+# system/collections.yaml
+collections:
+  - id: col_design_system
+    authoritative_source: external:design-repo   # or entity_keel
+    editing_authority: [role_design_lead, role_founders]
+    ownership_basis: entity        # entity | person:<actor_id> | contractor | client | other
+    permitted_copies: [keel://derived/dv_design_site]
+```
+
+```yaml
+# frontmatter of a knowledge object
+id: ko_7f3a2c
+collection: col_design_system
+status: accepted                   # server-controlled
+revision: 3f9c…                    # server-controlled: Git blob SHA of the object's body (the content below the frontmatter) at its accepted revision
+```
+
+Knowledge objects follow spec §20.2. `status` (`proposed`, `reviewed`, `accepted`, `superseded`; flags `stale`, `disputed`), `revision` and any `authority` block are **server-controlled**: an edit that changes them is rejected. An item-level `authority` block is needed only when an item differs from its collection *(triggered)*.
+
+Status of items that are not knowledge objects (originals, work outputs) is held in a derived status index rebuilt from acceptance events.
+
+Proposals, including proposed knowledge revisions, are stored under `proposals/` with their target, base revision, author and state. They are backed up and exported with the repository, and retrieval never returns them as accepted content. Until a work output is accepted, its only copy is protected from cleanup (spec §17.6).
+
+## 4. Principals, credentials and bootstrap
+
+### 4.1 Principal types
+
+Every credential belongs to one principal: a **human** actor or an **agent runtime** of a registered agent definition. Governance operations — `accept`, `grants`, `credentials`, `exports`, authority transfer — are refused for agent runtimes, whatever their grant says. An agent may propose; a human accepts.
+
+Each governance operation also requires the matching decision right in `system/decision-rights.yaml`: `accept` a right over the target's collection or decision type, `grants` and `credentials` a grant-issuing right, `exports` an export right. A full export, or any export containing audit records, also requires the audit right (spec §32.3). Being human is necessary, not sufficient.
+
+### 4.2 Credentials
+
+- Every person and every agent runtime has its **own credential**. There are no shared tokens and no entity-wide keys for consumers.
+- Day one: opaque, revocable bearer tokens, one per runtime, stored only as hashes on the Keel host and checked on every request, rotated on a schedule and whenever a machine changes hands. Short-lived tokens issued from a longer-lived device credential are *(triggered)* by the first non-founder consumer.
+- A missing, expired, revoked or unrecognized credential is rejected (`401`). It is never downgraded to anonymous access.
+- The contract is served only over TLS. The first instance is reachable only over a private network or with mutual TLS, and applies request-size and rate limits (`413`, `429`).
+- Consumer machines keep tokens in the operating system's keychain or a file readable only by the agent's user. A human's token is never placed in an agent's configuration and is stored where no agent runtime can read it — under a different operating-system user from the one agents run as, or as a hardware-bound key that requires the person's presence for each governance operation.
+
+### 4.3 Bootstrap
+
+1. The governance layer writes `system/founding-decision.md`: operational owner, first roles, first agent definitions and grants, first data-use terms. For a small entity, its founders approve it together; for a one-person entity, its founder (spec §23.5).
+2. On the Keel host, `keel admin bootstrap --founding-decision <file>` records the decision as the first events, creates the first human credentials and is then disabled.
+3. Humans issue further credentials and grants through the contract.
+
+### 4.4 Grant rules
+
+- A grant never exceeds the issuer's own rights.
+- No actor issues a grant to itself or to its own agent runtimes unless the governance layer has only one member; otherwise a second member of the governance layer approves it.
+- A material change to an agent's integration definition (new data class, recipient, retention, or a processor not on the permitted list) suspends the affected grants until a human approves them again (spec §17.2).
+- Revoking a grant or credential takes effect on the next request and ends any offline allowance (§9.3).
+
+## 5. Service contract v1 (draft)
+
+A small HTTP API. Every profile offers it unchanged; switching profile or host changes the base URL and credentials, not the contract. Payloads are JSON (UTF-8). Every endpoint has a JSON Schema published with the implementation; the shapes below are normative for field names and meaning.
+
+### 5.1 Discovery, identity and status
+
+| Method and path | Auth | Purpose |
+| --- | --- | --- |
+| `GET /.well-known/keel` | none | `keel_version`, `api_versions`, `export_format_version`, offered functions and endpoint paths. No entity content, names or counts. |
+| `GET /v1/whoami` | any | The authenticated principal: type, actor, agent definition, runtime, grants and expiries. Clients call it at start-up and log it. |
+| `GET /v1/status` | any | Availability per function as implemented, installed, enabled, authorized for the caller, reachable and healthy; stale or unknown values labelled. |
+
+### 5.2 Operations
+
+| Method and path | Who | Request (key fields) | Receipt `state` |
+| --- | --- | --- | --- |
+| `POST /v1/ingest` | human, agent | `item` (bytes or JSON), `source`, `source_original_time`, `collection`, `sensitivity` | `received_preserved` |
+| `POST /v1/retrieve` | human, agent | `question`, `purpose`, `grant_id`, `max_sensitivity` | — (returns results and `context_receipt_id`) |
+| `GET /v1/items/{ref}` | human, agent | — | — (context receipt written) |
+| `GET /v1/items?collection=&status=` | human, agent | filters, cursor | — |
+| `POST /v1/knowledge` | human, agent | `collection`, `content` | `proposed` |
+| `PUT /v1/knowledge/{id}` | human, agent | `base_revision` (blob SHA of the body, §3.7), `content` | `proposed` (a proposed revision) or `409` conflict |
+| `POST /v1/propose` | human, agent | `target_ref` or new decision, `rationale`, `evidence_refs` | `proposed` |
+| `GET /v1/proposals?state=open` | human, agent | filters | — (the review queue) |
+| `POST /v1/accept` | human | `target_ref`, `target_revision`, `outcome` (`accepted`, `rejected`, `deferred`, `conflicted`), `reason` | the outcome |
+| `POST /v1/events` | human, agent | an observation event of an allowed client type | `recorded` |
+| `POST /v1/grants` · `DELETE /v1/grants/{id}` | human | grant per spec §15.6 | `issued` / `revoked` |
+| `POST /v1/credentials` · `DELETE /v1/credentials/{id}` | human | principal, runtime | `issued` / `revoked` |
+| `POST /v1/exports` | human | `scope` (full or scoped), `purpose` | `produced` |
+| `POST /v1/intake-packages` | human, agent | package (§7) | `staged`, then the import report |
+
+An accepted proposed revision becomes the object's current content in one service commit; until then retrieval returns the accepted revision and labels the proposal.
+
+Every other change to the System zone — roles, decision rights, circles, actor and agent definitions, collections, classification, processors, boundaries, guarded actions, retention, deployment, audit settings and checks — and every approval (activating an imported definition, re-approving a suspended grant, an authority transfer under §7.4) is a `propose` with a `keel://system/…` or decision target, followed by `accept` from a holder of the matching decision right. The service then writes the change in one signed commit and emits the matching event (`agent_definition_updated`, `access_changed`, `authority_transferred`, `decision_approved`). Intake packages and `ingest` never change System-zone definitions; such content arrives as an inactive proposal.
+
+### 5.3 Receipts
+
+Every write returns:
+
+```json
+{ "event_id": "ev_000123", "refs": ["keel://knowledge/ko_7f3a2c"],
+  "state": "proposed", "readback_sha256": "…", "request_id": "rq_…" }
+```
+
+`readback_sha256` is computed over the stored bytes for files and over the RFC 8785 canonical JSON form for JSON payloads. A client reports an action as done only when it holds a receipt whose hash matches what it sent. For Git-backed writes, the receipt is returned only after the commit.
+
+### 5.4 Idempotency and timeouts
+
+- Every write carries an `Idempotency-Key` header, scoped per caller and endpoint.
+- Clients derive the key per item: the source's own id where one exists (for a file in a repository, its path plus blob SHA, not the commit), otherwise a content hash, and source plus time only where identical content can legitimately repeat.
+- Repeating a request with the same key and the same body returns the original receipt. The same key with a different body returns `409`.
+- A lost response is not a rejection: retry with the same key, never under a new one.
+
+### 5.5 Retrieval, disclosure and context receipts
+
+`retrieve` returns ranked items, each with `ref`, `status`, `excerpt`, `source_refs`, `sensitivity` and `origin` (`internal` or `external_untrusted`, so agents can treat untrusted inbound content as data). An answer combined from several items carries the most restrictive sensitivity of its sources (spec §15.6). Lists of withheld items are *(triggered)* by the first external or partner recipient; until then nothing about withheld items is returned.
+
+A **context receipt** is written to the audit stream for **every disclosure** of entity content: `retrieve`, `GET /v1/items`, exports, calls to external processors, and channel output. It records the recipient, grant, purpose, returned refs with hashes, and transformations (summarized, redacted, generalized). Routing to a cheaper or faster processor never widens the candidate set or the recipients. Exports and channel output to external parties are also recorded as events referencing their context receipts (spec §31.2); routine calls to permitted processors stay in the audit stream.
+
+### 5.6 Adapters
+
+- **MCP.** The MCP server exposes only `keel_whoami`, `keel_status`, `keel_retrieve`, `keel_get_item`, `keel_list_items`, `keel_ingest`, `keel_propose_knowledge`, `keel_propose` and `keel_list_proposals`. Governance operations are not exposed to agents. Each tool is a thin call with the runtime's own token. The server holds no entity content and no entity-wide credential; it may hold the runtime's operating-rules cache (§9.3).
+- **Unavailability is explicit.** When the Keel cannot be reached or a check has blocked the consumer, tools return `keel_unavailable` or `keel_blocked`, never empty results, so an agent cannot mistake an outage for "nothing found" and answer from its own model knowledge as if grounded.
+- **CLI and SDK.** Thin clients over the same endpoints; the CLI is the normal surface for human governance operations.
+- **Brokers.** A service that calls the contract on behalf of an actor passes that actor's identity and grant and never substitutes a broader credential. Its requests are evaluated as its own principal, narrowed to the actor's grant; a broker never performs governance operations.
+
+### 5.7 Errors
+
+Every error returns `{ "error": "<code>", "reason_code": "<generic code>", "request_id": "…" }` and never echoes content the caller may not see.
+
+`400` invalid · `401` unauthenticated · `403` known item, operation outside grant · `404` unknown **or not visible to the caller** (spec §15.5) · `409` conflict or idempotency mismatch · `413` too large · `422` refused by policy (for example a processor not on the permitted list, or a governance operation from an agent runtime) · `429` rate limited · `503` function unavailable (see `/v1/status`).
+
+## 6. Integrity checks
+
+These run from day one, because they catch failures that otherwise go unnoticed for weeks.
+
+| Check | How it is automated | When |
+| --- | --- | --- |
+| **Grounding (server side)** | `system/checks/grounding.yaml` holds 10–20 questions, each tied to a canary fact that exists only in the Keel's own content and cannot be guessed, with the expected `keel://` refs. The check calls `retrieve` and passes when the expected refs are returned. | Before first use, after every intake, after every restore |
+| **Grounding (agent side)** | The same questions asked through each consumer's agent via MCP; the answer must contain the canary fact and cite refs that `retrieve` returned in that session. | Before a consumer gets a grant, then on a schedule *(triggered: scheduled runs once there are several consumers)* |
+| **Receipts** | Ingest a known item, compare `readback_sha256`, repeat with the same key, confirm one item and one event. | At deployment and after upgrades |
+| **Client conformance** | For each consumer: `whoami` matches its registration; an out-of-grant request returns `403`/`404`; an unauthenticated call returns `401`; a governance tool is absent from its MCP list. | Before a consumer gets a grant |
+| **Storage integrity** | Verify the event and audit hash chains, scrub originals against their content hashes, and flag commits not made by the service. | Daily |
+| **Export** | Produce a scoped export, reconstruct it in a clean instance, compare ids, counts, checksums and the server-side grounding answers. | At deployment and on a schedule (spec §35.4) |
+
+Results are recorded as `grounding_check_run` and `restore_rehearsed` events; failures write `incident_candidate` audit records. **Blocking** means: a failed consumer check suspends that consumer's grants; a failed server-side check marks the affected function unhealthy in `/v1/status`, and agents receive `keel_blocked`.
+
+Incidents (spec §32.3) — for example a grant used after expiry, repeated authentication failure, a foreign commit or an unhealthy Keel-native function — are recorded as `incident_recorded` events with references to their audit records. `system/audit-settings.yaml` lists which record types count as incidents.
+
+## 7. Intake and authority transition
+
+### 7.1 Keel Intake Package
+
+```
+manifest.yaml        # package id, prepared_by, scope, exclusions, format version
+items/
+checksums.sha256
+provenance.yaml      # per collection (or item): original location, creator, dates
+ownership.yaml       # ownership basis per collection, with item exceptions
+mapping.yaml         # target collections, data classes, sensitivity
+loss-report.md       # what could not be carried, uncertainties, third-party data minimized
+```
+
+The operational owner or a delegated role defines scope and exclusions; agents may prepare the package. Day-one validation covers container, checksums, ownership and secret scanning; full five-stage validation (container, schema, integrity, semantics, function support) is *(triggered)* at multi-source scale. Technical validity is never approval. Items with unresolved ownership stay `guarded_pending`. Third-party personal data is minimized before import. Imported agent, instruction and connector definitions arrive inactive.
+
+### 7.2 Import report
+
+Every import writes `intake/<package-id>/import-report.md` and an `intake_package_imported` event listing imported, quarantined, rejected and unresolved items, conflicts kept side by side, and connectors needing reauthorization. Imported items remain unaccepted until accepted (Principle 29).
+
+### 7.3 Externally governed material
+
+Material that already has its own source of record — such as a design system maintained in its own repository — stays authoritative there (`external_referenced`, spec §17.4). The Keel holds a version-bound reference (repository, path, revision) plus the entity's adoption record and the derived views it needs, not a competing editable copy.
+
+### 7.4 Authority transition
+
+Moving material into the Keel from a founder's machine, a shared drive or another system follows spec §17.5, in batches by collection:
+
+1. Record the current authoritative source for the collection.
+2. Copy it as an intake package and verify checksums and a full readback.
+3. Run a scoped export of the collection and reconstruct it in a clean instance.
+4. The role with the decision right records the switch as a decision; the service emits `authority_transferred`.
+5. The former source is labelled a snapshot. Deleting it is a separate decision.
+
+Material already retained is referenced, not ingested again.
+
+## 8. Exports
+
+Export bundle format v1 is a directory or archive containing: for a full export, a Git bundle of the repository; for a scoped export, only the in-scope knowledge objects and the System-zone definitions needed to interpret them, at their current revisions and without repository history; the originals and events in scope; the import reports in scope; audit records in scope and within retention, only when the requester holds the audit right; `manifest.yaml` (scope, purpose, entity id, versions, counts, checksums, producing request) and the rebuild instructions. It never contains secrets, credential hashes or the idempotency index. Every export writes `export_produced` and a context receipt.
+
+## 9. Operations
+
+### 9.1 Backup and restore
+
+Back up the Git repository, originals, events, the audit stream (within retention) and `intake/` (import reports and `guarded_pending` items; `excluded` material is not backed up) together, with versioning; derived data is excluded where rebuild instructions exist. A restore provisions from the template, restores the stores, **re-issues all credentials** (old tokens never carry over), runs the integrity checks and writes a restore report that separates restored data from working Keel-native functions (spec §35.1, §35.4). Recovery is rehearsed on a schedule.
+
+### 9.2 Upgrades and monitoring
+
+Upgrades are deployed with the receipt and grounding checks run before and after. Monitoring alerts on: failed checks, broken hash chains, foreign commits, authentication failures above a threshold, processor errors, and storage growth.
+
+### 9.3 Operating bootstrap
+
+Each consumer and Keel-native function may keep a small, secret-free copy of its last verified operating rules (its grants, permitted processors, guarded actions) with `verified_at` and `valid_until`. `valid_until` is short (24 hours by default) and never later than any grant's expiry. While the Keel is unreachable, agents may continue only work those rules still allow that does not need Keel content, must not present answers as grounded in Keel content, and keep new items in a local queue reported as **pending, not received** until a receipt arrives. Losing connectivity never creates permissions, and an expired cache allows nothing.
+
+## 10. Communication layer (when channels are added)
+
+Channels are **not part of the Minimum Viable Keel**. Add them after the grounding and receipt checks pass (spec §36 step 4), one channel at a time. The patterns implement spec §24.5–24.8.
+
+### 10.1 Topology
+
+When channels exist, one agent handling all channels plus all task execution is not workable. The channel agent owns the channels: it receives inbound on every surface, resolves counterpart identity, maintains conversational continuity, routes work inward and delivers results outward. Action executors do the work and never talk to the outside world directly. Both use the information core only through the contract.
+
+### 10.2 Channels
+
+| Channel class (spec §24.6) | Purpose | Notes |
+| --- | --- | --- |
+| Universal: email | Zero-install reach; document exchange | Usually the first channel; an agent mailbox on the entity's own domain |
+| Universal: voice | Synchronous reach by phone | A telephony number also gives dial-in to meetings |
+| Universal: SMS | Notifications and confirmations | |
+| Platform: team chat | Internal convenience | Platform-controlled; capabilities can change externally |
+| Private owner channel | Authenticated line to the operational owner | Some messaging bot interfaces cannot do interactive voice; use the message-then-call pattern |
+
+Each channel declares its **circle scope** and **identity-assurance expectation** (spec §24.6). By default agents identify themselves as agents on every channel; the founding decision records the entity's disclosure policy.
+
+### 10.3 Identity resolution and agent-initiated contact
+
+The channel agent maps phone numbers, addresses and chat identities to actor records (spec §24.7) **before** boundary rules apply; unknown counterparts get the guarded default. An approval arriving through a channel counts only when the sender's identity is verified under these rules (Principle 28). Agent-initiated contact follows spec §24.8: record → asynchronous message → human-initiated call → agent-initiated call only in authorized cases.
+
+### 10.4 Meetings and voice
 
 | Mode | Method | Cost profile |
 | --- | --- | --- |
-| Asynchronous | Recording/transcript dropped into the inbox after the meeting | Cheapest; no live infrastructure |
-| Live listener | Dial-in via the telephony number (works across Zoom/Meet/Teams — anything with phone bridging), or a platform-specific bot participant | Per-minute telephony cost; queryable mid-meeting |
+| Asynchronous | Recording or transcript ingested after the meeting | Cheapest; the default, and part of the Minimum Viable Keel |
+| Live listener | Dial-in or a platform bot participant | Per-minute cost; queryable mid-meeting |
 | Interactive participant | Platform integration or dial-in with a real-time voice model | Highest integration and model cost |
 
-Reference rule: default to asynchronous; upgrade to listener when mid-meeting recall is wanted; interactive only where the meeting is designed around agent contribution. Platform integrations are added by demand (one at a time), since dial-in already covers baseline presence everywhere.
+Route interactive voice to real-time voice models and asynchronous work to strong reasoning models, both from the permitted-processor list. Evaluate existing open-source communication layers before building custom orchestration.
 
-## 5. Intake surfaces
+## 11. Intake surfaces
 
-All surfaces feed the same universal inbox (spec §17):
+All surfaces feed the same universal inbox:
 
-- **Email forwarding** — forward anything, attachments included
-- **Web interface** — upload files, trigger/stop recordings, view dashboards and processing status
-- **Drop folder** — a shared folder on the user's machine synced accountlessly (validated example: Syncthing-style peer sync or SFTP); processed outputs can be returned to the same folder
-- **Passive recording layer** — background capture per spec §17, gated by sensitivity/consent review before promotion
-- **Direct desktop/terminal access** — the VM's own desktop as the traditional path for hands-on work
-- **Connected systems** — connectors per spec §17.2, each with a source-promotion state
+- **Contract `ingest`** — the default for agents and tools
+- **Meeting transcript drop** — asynchronous capture (§10.4)
+- **Drop folder** — a synchronized folder; an intake surface, never an Entity Keel. Outputs returned to it are labelled projections.
+- **Web interface** — upload, status and the review queue. The Keel stays fully operable without any particular web UI.
+- **Email forwarding** — when an email channel exists
+- **Passive recording** — background capture per spec §17.1, gated by consent and sensitivity review before processing beyond `parked`
+- **Connected systems** — each with an integration definition (spec §17.2) and a source-promotion state; registering a connector does not authorize backfill, and backfill does not authorize ongoing collection
 
-## 6. Deployment model
+## 12. Deployment model
 
-### 6.1 Golden image (Keel Template)
+### 12.1 First instance and Keel Template
 
-A duplicable machine image per entity/project containing everything **except** entity data and credentials:
+The first proof instance is provisioned by hand following §3 and the configuration reference. The Keel Template — a duplicable, data-empty, secret-free image — is extracted from it afterwards (§14) and contains the storage skeleton, the Keel-native functions, the contract service and adapters, inactive agent definitions, the integrity checks and the configuration reference.
 
-- Agent CLI/runtime environment
-- Knowledge-layer skeleton (wiki structure, folder conventions, empty zones)
-- Agent behavior files and role definitions
-- Communication orchestrator (unconfigured)
-- Starter documentation: the configuration reference
+### 12.2 Configuration reference
 
-### 6.2 Configuration reference
+One document that onboards a person and guides a provisioning agent (spec §35.2): required configuration (entity identity, storage locations, operational owner, the founding decision) and optional configuration (each processor, connector and channel, where its credential comes from, what enabling it does). Secrets are supplied at provisioning.
 
-One document, per spec §35.2, that is both human onboarding material and executable guidance for a provisioning agent:
+### 12.3 Lifecycle
 
-- **Required configuration** — the minimum to run (core credentials, storage location, owner identity)
-- **Optional configuration** — each channel, connector, and capability, with where to obtain each credential and what enabling it does
-- Secrets supplied at provisioning; never in the image, never in export bundles
-
-### 6.3 Instance lifecycle
+Mapped to the spec §36 adoption path:
 
 ```
-template → provision (entity supplies config) → pre-load context → operate → export bundle (continuous capability) → rebuild/migrate/hand over
+provision → founding decision → pre-load context (intake packages) → integrity checks → consumers granted
+  → informed first engagement → scope ratified with stakeholders → operate and expand by loop
+  → export (continuous) → rebuild / migrate / hand over
 ```
 
-Pre-loading context before first stakeholder contact follows the spec §36 adoption path: the instance should already recognize key stakeholders and speak to the entity's actual context at the first engagement.
+## 13. Minimum Viable Keel
 
-## 7. Minimum Viable Keel
+The smallest instance that can be trusted with real entity work. It implements the day-one column of spec §36 "Minimum forms".
 
-The smallest workshop-ready instance (realizing spec §36 concretely):
+- [ ] Host on the entity's own account; storage per §3.1
+- [ ] `system/keel.yaml`, `provisioning-manifest.yaml` and `deployment.yaml`
+- [ ] Founding decision recorded and bootstrapped (§4.3)
+- [ ] Roles, decision rights, circles and actor records with principal types
+- [ ] Data-use terms, a few data classes, boundary rules and guarded-action rules
+- [ ] One agent definition and one coarse grant per agent (consumer and Keel-native); one credential per person and per runtime
+- [ ] Permitted-processor list
+- [ ] Contract endpoints of §5.2 and the restricted MCP adapter
+- [ ] Event log and separate audit stream, both hash-chained
+- [ ] Entity foundation pre-loaded: purpose, strategy, stakeholders (spec §36)
+- [ ] Collection declarations with authority and ownership basis
+- [ ] First intake package imported with an import report
+- [ ] Asynchronous meeting capture (transcript drop)
+- [ ] Integrity checks of §6 passing
+- [ ] Backup running and one restore rehearsed
 
-- [ ] VM (or equivalent) from the golden image
-- [ ] Knowledge layer initialized (wiki structure + visual inspection tool)
-- [ ] Universal inbox operating (email forwarding at minimum)
-- [ ] Entity foundation pre-loaded: purpose, strategy materials, stakeholder list
-- [ ] Actor-channel-identity records for key stakeholders
-- [ ] Email channel live on the entity's domain
-- [ ] Telephony number provisioned (voice + SMS + meeting dial-in)
-- [ ] Private owner channel established
-- [ ] Meeting capture path (recording drop at minimum)
-- [ ] Recording/upload web surface or drop folder
-- [ ] Guarded-action rules and unknown-party posture configured
-- [ ] Export path verified (a bundle can be produced from day one)
+Deferred until triggered: channels and live meeting modes (§10), item-level authority blocks, per-task and short-lived credentials, withheld-item lists, full five-stage intake validation, scheduled agent-side grounding runs, erasure workflows, Keel Managed operator separation.
 
-## 8. Roadmap
+## 14. Design review questions and roadmap
 
-1. **Seed draft (this document)** — layers, topology, channel model, deployment shape
-2. **Reference architecture v1** — service contract definition (API surface), event/knowledge storage conventions as schemas, connector model
-3. **Keel Template v0** — first publishable golden image + configuration reference
-4. **Keel Self-Hosted alpha** — installable distribution
-5. **Keel Managed** — service profile on the same contract
+Ask for every significant component or change:
+
+1. Which role does it have (§2), and is it part of the Keel or a consumer?
+2. What state does it create, and which zone and store hold it?
+3. Can it be replaced without changing the entity's identity, ids or knowledge?
+4. Which grant, data classes and processors does it use?
+5. Which check in §6 proves it works, and which status word describes it now?
+
+Report progress with separate words: proposed, implemented locally, tested, deployed, authorized, accepted for use. "Configured in the template" is not "working".
+
+Roadmap:
+
+1. **Seed draft v0.1** (2026-07-10). *Done.*
+2. **Reference architecture v1.0** (this document): component roles, storage, contract `v1-draft`, checks, intake, operations. *Draft.*
+3. **First proof instance**: one real entity's Keel built against v1.0, labelled a proof instance, not a release. Its evidence revises this document and confirms or changes contract `v1`.
+4. **Keel Template v0**: extracted from the proof instance.
+5. **Keel Self-Hosted alpha**: installable distribution.
+6. **Keel Managed**: only after a launch gate — a proof instance genuinely in use, export and import proven in both directions, the contract testable by third-party clients, operational confidence, a product reason, and a decision by the operating entity's governance. The operator's own reference Keel never doubles as the service's control plane or a shared tenant environment, and every processing job binds exactly one Entity Keel.
 
 ---
 
