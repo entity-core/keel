@@ -997,14 +997,16 @@ class Service:
         return self.receipt(ev, [meta["target_ref"], item["ref"]], outcome, self._readback_request(line), rid)
 
     def _validate_system_change(self, m, p, sys_id, kind, ident, content, changes, extra_events, proposer=None) -> None:
-        multi = not self.single_member_governance(m)
         me = p.actor_id
+        # The single-member exemption from self-approval rules applies only to the sole member itself;
+        # any non-member approver is always checked strictly (round-3 verification gap, 2026-11-22).
+        strict = (not self.single_member_governance(m)) or me not in m.governance_layer
         if kind == "grant":
             if content.get("id") != ident or not content.get("actor"):
                 raise KeelError(400, "invalid_request", "grant_id_and_actor_required")
             g = grant_from_dict(content)
             grantee_owner = m.agents.get(g.actor, {}).get("owner")
-            if multi and (me in (g.actor, grantee_owner) or me not in m.governance_layer):
+            if strict and (me in (g.actor, grantee_owner) or me not in m.governance_layer):
                 raise KeelError(422, "refused_by_policy", "self_approval_refused")
             if g.state == "active":
                 self._check_grant_within_issuer(m, p, g)
@@ -1038,10 +1040,10 @@ class Service:
                         transfer.get("to") != col.get("authoritative_source") or
                         not transfer.get("source_version") or not transfer.get("source_ref") or
                         not col.get("editing_authority") or transfer.get("requested_by") != proposer or
-                        (multi and (transfer.get("requested_by") == me or transfer.get("requested_by") not in m.governance_layer))):
+                        (strict and (transfer.get("requested_by") == me or transfer.get("requested_by") not in m.governance_layer))):
                         raise KeelError(422, "refused_by_policy", "authority_transfer_required")
                     extra_events.append(("authority_transferred", {"collection": col["id"], "transfer": transfer}))
-        elif kind == "actor" and ident == me and multi:
+        elif kind == "actor" and ident == me and strict:
             if set(content.get("roles", [])) - m.actor_roles(me):
                 raise KeelError(422, "refused_by_policy", "self_approval_refused")
         elif sys_id == "decision-rights":
@@ -1056,7 +1058,7 @@ class Service:
                 me not in new_members or proposer not in old_members or proposer == me
             ):
                 raise KeelError(422, "refused_by_policy", "governance_reduction_requires_distinct_retained_member")
-            if not multi:
+            if not strict:
                 return
             collections = set(m.collections) | set(trial.collections) | {"__future_collection__"}
             types = {"__future_decision_type__"}

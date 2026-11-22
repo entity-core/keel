@@ -302,3 +302,19 @@ def test_o4_rehearsal_retains_coherent_lock_through_reconstruction(keel, monkeyp
         for thread in threads:
             thread.join(timeout=2)
     assert finished.is_set()
+
+
+def test_g1_interim_non_member_cannot_widen_own_rights(interim):
+    """Round-3 verification gap: in a single-member layer, the exemption applies only to the sole member."""
+    k = interim
+    rights = [dict(r) for r in k.service.model().decision_rights]
+    rights.append({"id": "extra_audit_b", "kind": "audit", "holders": ["act_founder_b"]})
+    refused = k.change_system("keel://system/decision-rights",
+                              {"governance_layer": ["act_founder_a"], "decision_rights": rights}, acceptor=k.b)
+    assert refused.status_code == 422, refused.text
+    assert refused.json()["reason_code"] in ("self_approval_refused", "governance_member_required")
+    assert not any(r.get("id") == "extra_audit_b" for r in k.service.model().decision_rights)
+    # The sole member may still make the change (single-member interim exemption is for the member).
+    ok = k.change_system("keel://system/decision-rights",
+                         {"governance_layer": ["act_founder_a"], "decision_rights": rights}, acceptor=k.a)
+    assert ok.status_code == 200, ok.text
