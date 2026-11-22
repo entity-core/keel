@@ -298,3 +298,19 @@ def test_round2_legacy_snapshot_journal_is_not_silently_discarded(keel):
     assert exc.value.reason_code == 'legacy_transaction_recovery_required'
     assert (journal / 'originals').exists()
     assert keel.service.store._lockfile is None
+
+
+def test_store_creates_private_directories_under_permissive_umask(tmp_path, monkeypatch):
+    """Operational fix 2026-11-22: CLI runs under a 002 umask must not create group-writable store dirs."""
+    import os
+    from keel.config import Settings
+    from keel.storage import Store
+    old = os.umask(0o002)
+    try:
+        root = tmp_path / "root"
+        root.mkdir(mode=0o700); os.chmod(root, 0o700)
+        Store(Settings(root=root, development=True))
+        for sub in ("originals", "originals/sha256", "originals/meta", "events", "audit", "derived", "intake", "secrets"):
+            assert (root / sub).stat().st_mode & 0o077 == 0, sub
+    finally:
+        os.umask(old)

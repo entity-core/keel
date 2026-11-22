@@ -340,7 +340,12 @@ class Store:
         self.secrets = r / "secrets"
         for d in (self.originals / "sha256", self.originals / "meta", r / "events", r / "audit", self.derived,
                   self.intake, self.secrets):
-            d.mkdir(parents=True, exist_ok=True)
+            created = not d.exists()
+            d.mkdir(parents=True, exist_ok=True, mode=0o700)
+            if created:  # mkdir's mode is masked by the caller's umask; set it explicitly
+                os.chmod(d, 0o700)
+                if d.parent != r and d.parent.stat().st_uid == os.geteuid():
+                    os.chmod(d.parent, 0o700)
         os.chmod(self.secrets, 0o700)
         for d in (self.repo, self.originals, self.originals / "meta", self.originals / "sha256", r / "events", r / "audit", self.derived, self.intake, self.secrets):
             if d.exists() and (d.is_symlink() or d.stat().st_uid != os.geteuid() or d.stat().st_mode & 0o022):
