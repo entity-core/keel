@@ -184,7 +184,9 @@ def import_package(service: Service, p: Principal, body: dict, rid: str, idem: s
             if not basis or basis == "unresolved":
                 _keep(stage / "guarded_pending" / path, content)
                 report["unresolved"].append({"path": path, "reason": "ownership_unresolved",
-                                             "disposition": "guarded_pending"})
+                                             "disposition": "guarded_pending", "collection": collection,
+                                             "sensitivity": spec.get("sensitivity") or m.collections[collection].get(
+                                                 "default_sensitivity", "internal"), "sha256": sums[path]})
                 continue
             prov = (provenance.get("items") or {}).get(path) or (provenance.get("collections") or {}).get(collection, {})
             try:

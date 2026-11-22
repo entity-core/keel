@@ -13,7 +13,7 @@ import yaml
 from datetime import datetime, timezone, timedelta
 
 from .model import SystemModel
-from .service import EXPORT_FORMAT_VERSION, KEEL_VERSION, Principal, Service
+from .service import EXPORT_FORMAT_VERSION, KEEL_VERSION, Principal, Service, scan_for_secrets
 from .util import KeelError, canonical_json, new_id, ref, sha256_hex, split_frontmatter, utc_now, safe_yaml, parse_time
 
 REBUILD = """# Rebuilding from this export (bundle format v1)
@@ -23,7 +23,8 @@ REBUILD = """# Rebuilding from this export (bundle format v1)
    Scoped export: commit `repo/` (knowledge objects and the System-zone definitions needed to interpret them)
    as the first commit of a new repository.
 3. Copy `originals/` (content-addressed `sha256/` plus write-once `meta/`), `events/` and, if present, `audit/`
-   and `intake/` import reports into the new root.
+   and `intake/` import reports and permitted pending payloads into the new root.
+   Raw intake packages and secret quarantine are deliberately excluded.
 4. Re-issue all credentials (old tokens never carry over), then run `keel check all`.
    A scoped bundle includes interpretation identities, but no grants or decision rights. Provision new
    governance/access explicitly before operating the reconstructed scope as a new service.
@@ -35,6 +36,51 @@ and the server-side grounding answers.
 
 def _in_scope(collection: str | None, scope: list[str] | None) -> bool:
     return scope is None or collection in scope
+
+
+def _pending_payloads(service, report, data, scope, principal=None):
+    """Select only reported pending items, never a raw package or quarantine directory."""
+    m = service.model()
+    quarantined = {r["path"] for r in data.get("quarantined", [])}
+    legacy = None
+    for row in data.get("unresolved", []):
+        path = row["path"]
+        disposition = row.get("disposition", "unresolved")
+        if disposition not in ("unresolved", "guarded_pending") or path in quarantined:
+            continue
+        parts = path.split("/")
+        if not path.startswith("items/") or any(p in ("", ".", "..") for p in parts) or "\\" in path:
+            raise KeelError(422, "invalid_pending_path")
+        payload = report.parent / disposition / path
+        if any(p.is_symlink() for p in (payload, *payload.parents) if p.is_relative_to(service.store.root)):
+            raise KeelError(422, "invalid_pending_path")
+        metadata = dict(row)
+        if not all(metadata.get(k) for k in ("collection", "sensitivity", "sha256")):
+            # Earlier intake reports lack these fields; recover them from the retained package.
+            from .intake import _container
+            if legacy is None:
+                files, _ = _container((report.parent / "package.zip").read_bytes())
+                mapping = safe_yaml(files["mapping.yaml"])
+                sums = {line.split("  ", 1)[1]: line.split("  ", 1)[0]
+                        for line in files["checksums.sha256"].decode().splitlines() if line.strip()}
+                legacy = mapping, sums
+            mapping, sums = legacy
+            spec = dict(mapping.get("default", {}), **mapping.get("items", {}).get(path, {}))
+            collection = spec.get("collection")
+            # A historical collection default may have changed since staging; do not guess a lower level.
+            metadata.update(collection=collection, sensitivity=spec.get("sensitivity") or m.sensitivity_levels[-1],
+                            sha256=sums.get(path))
+        if not _in_scope(metadata["collection"], scope):
+            continue
+        if principal is not None and not service.visible(m, principal, dict(metadata, kind="pending")):
+            continue
+        content = payload.read_bytes()
+        if scan_for_secrets(content):
+            continue
+        if sha256_hex(content) != metadata["sha256"]:
+            raise KeelError(422, "pending_payload_checksum_failed")
+        metadata["disposition"] = disposition
+        yield str(payload.relative_to(service.store.root)), metadata, content
 
 
 def _allowed_refs(record, allowed):
@@ -158,17 +204,25 @@ def build_export(service: Service, out: Path, scope: list[str] | None, include_a
                                                  "transformation": "scope_receipt_v1"}})
     audit_count = _write_ledger(service, out / "audit", audit, "time") if include_audit else 0
     reports = 0
+    pending_items = []
     for report in sorted(store.intake.glob("*/import-report.json")):
         data = json.loads(report.read_text())
+        pending = []
+        for rel, metadata, content in _pending_payloads(service, report, data, scope, principal):
+            _write(out / rel, content)
+            pending.append(metadata)
+            pending_items.append(rel)
         if scope is None:
-            for name in ("import-report.md", "import-report.json"):
-                _write(out / "intake" / report.parent.name / name, (report.parent / name).read_bytes())
+            _write(out / "intake" / report.parent.name / "import-report.json",
+                   canonical_json(dict(data, unresolved=pending)))
+            _write(out / "intake" / report.parent.name / "import-report.md",
+                   (report.parent / "import-report.md").read_bytes())
             reports += 1
         else:
             imported = [i for i in data.get("imported", []) if i.get("ref") in allowed]
-            if imported:
-                projection = {"package_id": data["package_id"], "imported": imported,
-                              "collections": sorted({i["collection"] for i in imported}),
+            if imported or pending:
+                projection = {"package_id": data["package_id"], "imported": imported, "unresolved": pending,
+                              "collections": sorted({i["collection"] for i in imported + pending}),
                               "source_sha256": sha256_hex(report.read_bytes()), "transformation": "scope_report_v1"}
                 _write(out / "intake" / report.parent.name / "import-report.json", canonical_json(projection))
                 reports += 1
@@ -180,8 +234,10 @@ def build_export(service: Service, out: Path, scope: list[str] | None, include_a
                 "includes_audit": include_audit, "source_commit": head, "produced_at": utc_now(),
                 "producing_request": producing, "ledger_format": "authenticated_projection_chain_v1",
                 "counts": {"knowledge_objects": len(knowledge_ids), "originals": len(original_ids),
-                           "events": event_count, "audit_records": audit_count, "import_reports": reports},
-                "ids": {"knowledge_objects": knowledge_ids, "originals": original_ids, "proposals": sorted(proposals)},
+                           "events": event_count, "audit_records": audit_count, "import_reports": reports,
+                           "pending_items": len(pending_items)},
+                "ids": {"knowledge_objects": knowledge_ids, "originals": original_ids, "proposals": sorted(proposals),
+                        "pending_items": sorted(pending_items)},
                 "checksums": checksums}
     manifest_bytes = yaml.safe_dump(manifest, sort_keys=False).encode()
     (out / "manifest.yaml").write_bytes(manifest_bytes)
@@ -347,4 +403,27 @@ def compare(source: Service, clean: Service, manifest: dict) -> list[str]:
     n_events = len(list(clean.store.events.records()))
     if n_events != manifest["counts"]["events"]:
         problems.append("event count differs")
+    pending_ids = manifest["ids"].get("pending_items", [])
+    actual_pending = sorted(str(p.relative_to(clean.store.root)) for disposition in ("unresolved", "guarded_pending")
+                            for p in clean.store.intake.glob(f"*/{disposition}/**/*") if p.is_file())
+    if actual_pending != pending_ids or len(actual_pending) != manifest["counts"].get("pending_items", 0):
+        problems.append("pending item ids/count differ")
+    for rel in pending_ids:
+        src_path, dst_path = source.store.root / rel, clean.store.root / rel
+        expected = manifest["checksums"][rel]
+        if (not src_path.is_file() or not dst_path.is_file() or
+            sha256_hex(src_path.read_bytes()) != expected or sha256_hex(dst_path.read_bytes()) != expected):
+            problems.append(f"pending item differs: {rel}")
+    reported_pending = []
+    for report in clean.store.intake.glob("*/import-report.json"):
+        report_rel = str(report.relative_to(clean.store.root))
+        if sha256_hex(report.read_bytes()) != manifest["checksums"].get(report_rel):
+            problems.append(f"pending report differs: {report_rel}")
+        for row in json.loads(report.read_text()).get("unresolved", []):
+            rel = f"intake/{report.parent.name}/{row['disposition']}/{row['path']}"
+            reported_pending.append(rel)
+            if rel not in pending_ids or row.get("sha256") != manifest["checksums"].get(rel):
+                problems.append(f"pending report differs: {rel}")
+    if sorted(reported_pending) != pending_ids:
+        problems.append("pending report item ids differ")
     return problems

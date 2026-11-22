@@ -89,6 +89,12 @@ class SystemModel:
         dr = y(SYSTEM_FILES["decision-rights"])
         self.decision_rights = dr.get("decision_rights", [])
         self.governance_layer: list[str] = dr.get("governance_layer", [])
+        if SYSTEM_FILES["decision-rights"] in files and (
+            not isinstance(self.governance_layer, list) or not self.governance_layer or
+            any(not isinstance(a, str) for a in self.governance_layer) or
+            len(set(self.governance_layer)) != len(self.governance_layer)
+        ):
+            raise KeelError(422, "refused_by_policy", "invalid_governance_layer")
         cls = y(SYSTEM_FILES["classification"])
         self.sensitivity_levels: list[str] = cls.get("sensitivity_levels", ["public", "internal", "confidential"])
         self.data_classes = {d["id"] for d in cls.get("data_classes", [])}
@@ -110,6 +116,8 @@ class SystemModel:
             elif path.startswith("system/grants/"):
                 g = safe_yaml(data)
                 self.grants[g["id"]] = grant_from_dict(g)
+        if any(not self.is_human(a) for a in self.governance_layer):
+            raise KeelError(422, "refused_by_policy", "governance_members_must_be_existing_humans")
 
     # ---- sensitivity
     def sensitivity_rank(self, level: str | None) -> int:

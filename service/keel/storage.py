@@ -329,27 +329,35 @@ class Store:
         r = settings.root
         if not settings.signing_key and not settings.development:
             raise KeelError(503, "signing_required")
-        if r.exists() and (not r.is_dir() or r.is_symlink() or r.stat().st_uid != os.geteuid() or (r.stat().st_mode & 0o777) != 0o700):
+        if r.is_symlink():
             raise KeelError(503, "unsafe_storage_root")
-        r.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if r.exists() and (not r.is_dir() or r.stat().st_uid != os.geteuid() or (r.stat().st_mode & 0o777) != 0o700):
+            raise KeelError(503, "unsafe_storage_root")
         self.root = r
         self.repo = r / "repo"
         self.originals = r / "originals"
         self.derived = r / "derived"
         self.intake = r / "intake"
         self.secrets = r / "secrets"
-        for d in (self.originals / "sha256", self.originals / "meta", r / "events", r / "audit", self.derived,
-                  self.intake, self.secrets):
-            created = not d.exists()
-            d.mkdir(parents=True, exist_ok=True, mode=0o700)
-            if created:  # mkdir's mode is masked by the caller's umask; set it explicitly
-                os.chmod(d, 0o700)
-                if d.parent != r and d.parent.stat().st_uid == os.geteuid():
-                    os.chmod(d.parent, 0o700)
-        os.chmod(self.secrets, 0o700)
-        for d in (self.repo, self.originals, self.originals / "meta", self.originals / "sha256", r / "events", r / "audit", self.derived, self.intake, self.secrets):
-            if d.exists() and (d.is_symlink() or d.stat().st_uid != os.geteuid() or d.stat().st_mode & 0o022):
+        directories = (self.originals, self.originals / "sha256", self.originals / "meta",
+                       r / "events", r / "audit", self.derived, self.intake, self.secrets)
+        # Check every existing component before making any directories or changing permissions.
+        for d in (self.repo, *directories):
+            if d.is_symlink() or (d.exists() and (not d.is_dir() or d.stat().st_uid != os.geteuid() or d.stat().st_mode & 0o022)):
                 raise KeelError(503, "unsafe_storage_directory")
+        if not settings.signing_key and any((self.secrets / name).exists() for name in
+                                            ("signing-required.json", "allowed_signers")):
+            raise KeelError(503, "signing_required", "signed_store_requires_key")
+
+        def create_private_directory(d):
+            if d.exists():
+                return
+            create_private_directory(d.parent)
+            d.mkdir(mode=0o700)
+            os.chmod(d, 0o700)  # Only this call's new directories, even under restrictive umasks.
+
+        for d in (r, *directories):
+            create_private_directory(d)
         self.events = ChainLog(r / "events", "recorded_time")
         self.audit = ChainLog(r / "audit", "time")
         self.signer = Signer(settings.signing_key, self.secrets / "allowed_signers")
@@ -360,11 +368,15 @@ class Store:
         self._verified_commits = {}
         self._lockfile = None
         self._snapshots: dict[str, dict[str, bytes]] = {}
-        self.signer.ensure_allowed_signers()
-        if not (self.secrets / "ledger-key.json").exists():
-            with self.write_lock():
-                if not (self.secrets / "ledger-key.json").exists():
-                    self.secret_save("ledger-key.json", os.urandom(32).hex())
+        with self.write_lock():
+            if not settings.signing_key and any((self.secrets / name).exists() for name in
+                                                ("signing-required.json", "allowed_signers")):
+                raise KeelError(503, "signing_required", "signed_store_requires_key")
+            if settings.signing_key:
+                self.secret_save("signing-required.json", True)
+            self.signer.ensure_allowed_signers()
+            if not (self.secrets / "ledger-key.json").exists():
+                self.secret_save("ledger-key.json", os.urandom(32).hex())
         for log in (self.events, self.audit):
             log.store = self
 

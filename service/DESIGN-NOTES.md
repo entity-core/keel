@@ -315,3 +315,43 @@ failures release the writer lock. New-format recovery tolerates lost/uncreated p
 fsyncs created directory links before the committed marker.
 
 Live impact: none. Working-tree edits only; the owner will commit. No push, remote contact or publishing.
+
+## Setup audit fixes
+
+2026-11-22. Targeted corrections from setup audit task `task-mwr6y0yp-kzq6jp` on `ops-fixes`.
+
+| Finding | Fix and approval rule | Regression coverage in `tests/test_setup_audit_fixes.py` |
+| --- | --- | --- |
+| G1: governance membership | Every membership change requires acceptance by a current governance member, including a single-member layer. The complete candidate model requires non-empty, unique membership referring to existing human actors, including after actor-definition changes. Omitted membership is copied into the proposal before calculating its revision. Older pending proposals with an omitted layer must be re-proposed, preserving exact revision binding. Membership reductions require two distinct current members: the proposer and an approver who remains in the candidate layer. A removed member cannot approve, and a retained member cannot unilaterally propose and approve a reduction to escape the multi-member self-grant rules. The last member cannot be removed. | `test_g1_interim_admission_requires_current_member_and_enables_multi_rules`, `test_g1_invalid_complete_membership_refused`, `test_g1_omitted_membership_preserved`, `test_g1_actor_replacement_cannot_invalidate_membership`, `test_g1_reduction_requires_distinct_retained_approver` |
+| C1: directory initialization | Validate all existing store directories before creating any. Reject a linked root and symlinks within it, including dangling links, non-directories, wrong owners and group/world-writable directories. Chmod only directories created by this invocation, including newly created intermediate parents; leave existing safe parents' modes untouched. | `test_c1_existing_paths_refused_before_creation_or_chmod`, `test_c1_existing_safe_parent_permissions_unchanged`; existing `test_store_creates_private_directories_under_permissive_umask` |
+| D1: unsigned development boundary | Development serving requires loopback for both HTTP and HTTPS. Signed stores persist a private signing-required marker under the common writer lock; unsigned reopening is refused before initialization effects, with a second check under the lock. Existing allowed-signers files also identify signed stores predating this marker. `/v1/status` retains its signing-state field (`enabled` or `disabled_unsigned`), now tested in both modes. | `test_d1_development_refuses_non_loopback_serving`, `test_d1_development_allows_loopback_http_and_https`, `test_d1_signed_store_cannot_reopen_unsigned_and_status_reports_signing`, `test_d1_unsigned_development_status_and_reopen` |
+| O5: pending intake recovery | Intake reports retain collection, sensitivity and checksum for unresolved items. Full and scoped exports include only reported, permitted `unresolved` and `guarded_pending` payloads; scope and current read sensitivity filter scoped payloads. No raw package ZIP or quarantine payload is exported. Pending payloads are scanned for secrets again and checked against their recorded checksum. Legacy report metadata is recovered from the retained package; absent historical sensitivity uses the highest classification, rather than assuming a potentially changed collection default. Reconstruction copies the retained pending bytes and compares item IDs, counts, payload hashes and import-report hashes/membership. | `test_o5_pending_payloads_round_trip_without_quarantine` (full/scoped, current/legacy reports, corruption and deletion), `test_o5_scoped_pending_respects_read_sensitivity_and_unresolved_disposition` |
+| O4: rehearsal lock duration | Deferred under the audit's optional-small-change allowance; the coherent lock remains. | `test_o4_rehearsal_retains_coherent_lock_through_reconstruction`; existing `test_review_cli_checks_hold_common_writer_lock` |
+
+O4 cannot safely be fixed by simply releasing the lock after export construction: construction itself
+authenticates source ledgers, catches up signed completed-day anchors, traverses Git history, signs
+projection records and builds a status projection. Reconstruction and comparison also consult the
+source's authentication key/checkpoints, accepted state and grounding answers. A detached snapshot must
+capture every one of those inputs consistently and separate source mutations from verification; copying
+only the bundle and unlocking would still compare it to mutable source state. That is a broader change
+than these targeted fixes. The current scheduled rehearsal can still block authentication and requests
+for its duration. The regression test explicitly verifies this retained behavior through reconstruction;
+no claim of reduced lock duration is made.
+
+Scoped reconstructed models deliberately omit decision rights and grants, as before. Validation of a
+governance layer applies when a decision-rights definition exists; a scoped reconstruction with no such
+definition transfers no governance authority.
+
+Live impact: none. Working-tree files only; no repository Git writes, remote contact or publishing.
+Tests use isolated local synthetic stores and repositories. Executed the requested full command from
+`service` against the final code and tests:
+
+```text
+DYLD_LIBRARY_PATH=/opt/homebrew/opt/expat/lib .venv/bin/python -m pytest -q
+171 passed, 28 warnings in 170.99s (0:02:50)
+SCALE 1000: retrieve=0.327018s list=0.285169s
+```
+
+The warnings are explicit unsigned-development fixtures and the intentional duplicate ZIP fixture.
+All 37 setup-audit regression cases passed, along with the 134 existing cases. Read-only
+`git --no-optional-locks diff --check` passed. The owner will commit the eight changed working-tree files.

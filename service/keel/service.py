@@ -786,6 +786,8 @@ class Service:
             else:
                 if not isinstance(content, dict):
                     raise KeelError(400, "invalid_request", "object_content_required")
+                if sys_id == "decision-rights" and "governance_layer" not in content:
+                    content = dict(content, governance_layer=list(m.governance_layer))
                 new = yaml.safe_dump(content, sort_keys=False, allow_unicode=True).encode()
             text = new.decode()
             current = m.files.get(path)
@@ -1042,8 +1044,20 @@ class Service:
         elif kind == "actor" and ident == me and multi:
             if set(content.get("roles", [])) - m.actor_roles(me):
                 raise KeelError(422, "refused_by_policy", "self_approval_refused")
-        elif sys_id == "decision-rights" and multi:
+        elif sys_id == "decision-rights":
+            if "governance_layer" not in content:
+                # Older proposals must be re-proposed with normalization to retain exact revision binding.
+                raise KeelError(422, "refused_by_policy", "governance_layer_required_repropose")
             trial = SystemModel(dict(m.files, **{"system/decision-rights.yaml": changes["system/decision-rights.yaml"]}))
+            old_members, new_members = set(m.governance_layer), set(trial.governance_layer)
+            if old_members != new_members and me not in old_members:
+                raise KeelError(422, "refused_by_policy", "governance_change_requires_member")
+            if old_members - new_members and (
+                me not in new_members or proposer not in old_members or proposer == me
+            ):
+                raise KeelError(422, "refused_by_policy", "governance_reduction_requires_distinct_retained_member")
+            if not multi:
+                return
             collections = set(m.collections) | set(trial.collections) | {"__future_collection__"}
             types = {"__future_decision_type__"}
             for right in m.decision_rights + trial.decision_rights:
@@ -1057,8 +1071,6 @@ class Service:
                         if (trial.has_right(me, k, collection, decision_type) and
                             not m.has_right(me, k, collection, decision_type)):
                             raise KeelError(422, "refused_by_policy", "self_approval_refused")
-            if set(trial.governance_layer) != set(m.governance_layer) and me not in m.governance_layer:
-                raise KeelError(422, "refused_by_policy", "governance_change_requires_member")
 
     # ================================================================== events
     def record_event(self, p: Principal, body: dict, rid: str, idem: str) -> dict:

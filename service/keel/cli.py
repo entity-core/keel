@@ -27,11 +27,14 @@ def cmd_serve(args) -> int:
     settings = Settings.from_env(**{k: v for k, v in (("root", args.root), ("bind_host", args.host),
                                                        ("port", args.port)) if v})
     tls = settings.tls_cert and settings.tls_key
+    try:
+        loopback = ipaddress.ip_address(settings.bind_host).is_loopback
+    except ValueError:
+        loopback = settings.bind_host == "localhost"
+    if settings.development and not loopback:
+        print("refusing development serving on a non-loopback address (HTTP or HTTPS)", file=sys.stderr)
+        return 2
     if not tls:
-        try:
-            loopback = ipaddress.ip_address(settings.bind_host).is_loopback
-        except ValueError:
-            loopback = settings.bind_host == "localhost"
         if not loopback or not settings.development:
             print("refusing to serve plain HTTP on a non-loopback address; set KEEL_TLS_CERT and KEEL_TLS_KEY",
                   file=sys.stderr)
