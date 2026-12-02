@@ -99,9 +99,13 @@ def build_server(client: KeelClient) -> MCPServer:
 
     @mcp.tool()
     def keel_retrieve(question: str, purpose: str, grant_id: str | None = None,
-                      max_sensitivity: str | None = None, limit: int = 10) -> dict:
-        """Ranked items with ref, status, excerpt, source_refs, sensitivity and origin; plus a context receipt id."""
+                      max_sensitivity: str | None = None, limit: int = 10, include_rejected: bool = False) -> dict:
+        """Ranked items with ref, kind, status, excerpt, source_refs, sensitivity, origin, origin_class and
+        provenance; plus a context receipt id. Only status "accepted" is accepted knowledge; "proposed" items are
+        unaccepted contributions. Rejected items are left out unless include_rejected is true."""
         body = {"question": question, "purpose": purpose, "limit": limit}
+        if include_rejected:
+            body["include_rejected"] = True
         if grant_id:
             body["grant_id"] = grant_id
         if max_sensitivity:
@@ -115,10 +119,12 @@ def build_server(client: KeelClient) -> MCPServer:
 
     @mcp.tool()
     def keel_list_items(collection: str | None = None, status: str | None = None, cursor: str | None = None,
-                        limit: int = 100) -> dict:
-        """List visible items (metadata only)."""
+                        limit: int = 100, include_rejected: bool = False) -> dict:
+        """List visible items (metadata only), each labelled with its status. Rejected items are left out unless
+        include_rejected is true."""
         params = {k: v for k, v in {"collection": collection, "status": status, "cursor": cursor,
-                                    "limit": limit}.items() if v is not None}
+                                    "limit": limit, "include_rejected": include_rejected or None}.items()
+                  if v is not None}
         return client.call("GET", "/v1/items", params=params)
 
     @mcp.tool()
@@ -157,7 +163,7 @@ def build_server(client: KeelClient) -> MCPServer:
         return client.call("POST", "/v1/propose", json=body, idempotency_key=_key("propose", body, idempotency_key))
 
     @mcp.tool()
-    def keel_list_proposals(state: str | None = "open") -> dict:
+    def keel_list_proposals(state: str | None = "proposed") -> dict:
         """The review queue."""
         return client.call("GET", "/v1/proposals", params={"state": state} if state else None)
 

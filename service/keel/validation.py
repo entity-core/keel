@@ -157,6 +157,7 @@ class EventRequest(RequestInput):
 class RetrieveRequest(RequestInput):
     question: str
     purpose: str
+    include_rejected: bool | None = None
 
 
 class GrantRequest(RequestInput):

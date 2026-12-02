@@ -204,7 +204,7 @@ Knowledge objects follow spec §20.2. `status` (`proposed`, `reviewed`, `accepte
 
 Status of items that are not knowledge objects (originals, work outputs) is held in a derived status index rebuilt from acceptance events.
 
-Proposals, including proposed knowledge revisions, are stored under `proposals/` with their target, base revision, author and state. They are backed up and exported with the repository, and retrieval never returns them as accepted content. Until a work output is accepted, its only copy is protected from cleanup (spec §17.6).
+Proposals, including proposed knowledge revisions, are stored under `proposals/` with their target, base revision, author and state. Proposal state uses the same words as receipts: `proposed` until decided, then `accepted`, `rejected`, `deferred` or `conflicted` (spec §17.6, §20.2); proposals stored earlier as `open` are reported and filtered as `proposed`. They are backed up and exported with the repository, and retrieval never returns them as accepted content: undecided knowledge proposals are visible at once in `retrieve` and `GET /v1/items`, labelled `kind: proposal` and `status: proposed` (spec §20.2, Principle 29). Until a work output is accepted, its only copy is protected from cleanup (spec §17.6).
 
 ## 4. Principals, credentials and bootstrap
 
@@ -256,13 +256,13 @@ A small HTTP API. Every profile offers it unchanged; switching profile or host c
 | Method and path | Who | Request (key fields) | Receipt `state` |
 | --- | --- | --- | --- |
 | `POST /v1/ingest` | human, agent | `item` (bytes or JSON), `source`, `source_original_time`, `collection`, `sensitivity` | `received_preserved` |
-| `POST /v1/retrieve` | human, agent | `question`, `purpose`, `grant_id`, `max_sensitivity` | — (returns results and `context_receipt_id`) |
+| `POST /v1/retrieve` | human, agent | `question`, `purpose`, `grant_id`, `max_sensitivity`, `include_rejected` | — (returns results and `context_receipt_id`) |
 | `GET /v1/items/{ref}` | human, agent | — | — (context receipt written) |
-| `GET /v1/items?collection=&status=` | human, agent | filters, cursor | — |
+| `GET /v1/items?collection=&status=&include_rejected=` | human, agent | filters, cursor | — |
 | `POST /v1/knowledge` | human, agent | `collection`, `content` | `proposed` |
 | `PUT /v1/knowledge/{id}` | human, agent | `base_revision` (blob SHA of the body, §3.7), `content` | `proposed` (a proposed revision) or `409` conflict |
 | `POST /v1/propose` | human, agent | `target_ref` or new decision, `rationale`, `evidence_refs` | `proposed` |
-| `GET /v1/proposals?state=open` | human, agent | filters | — (the review queue) |
+| `GET /v1/proposals?state=proposed` | human, agent | filters (`open` is read as `proposed`) | — (the review queue) |
 | `POST /v1/accept` | human | `target_ref`, `target_revision`, `outcome` (`accepted`, `rejected`, `deferred`, `conflicted`), `reason` | the outcome |
 | `POST /v1/events` | human, agent | an observation event of an allowed client type | `recorded` |
 | `POST /v1/grants` · `DELETE /v1/grants/{id}` | human | grant per spec §15.6 | `issued` / `revoked` |
@@ -297,7 +297,7 @@ Every write returns:
 
 ### 5.5 Retrieval, disclosure and context receipts
 
-`retrieve` returns ranked items, each with `ref`, `status`, `excerpt`, `source_refs`, `sensitivity` and `origin` (`internal` or `external_untrusted`, so agents can treat untrusted inbound content as data). An answer combined from several items carries the most restrictive sensitivity of its sources (spec §15.6). Lists of withheld items are *(triggered)* by the first external or partner recipient; until then nothing about withheld items is returned.
+`retrieve` returns ranked items, each with `ref`, `kind`, `status`, `excerpt`, `source_refs`, `sensitivity` and `origin` (`internal` or `external_untrusted`, so agents can treat untrusted inbound content as data). Each result and each `GET /v1/items` entry also reports `origin_class` (spec §21.4; `null` where the service does not know it) and `provenance` (submitter, source, received time) as properties separate from acceptance (spec §20.6). Only `accepted` items are accepted knowledge; undecided contributions are returned labelled with their status. Rejected items stay stored but are left out of `retrieve` and `GET /v1/items` unless the caller sets `include_rejected`; they are then still labelled `rejected`. An answer combined from several items carries the most restrictive sensitivity of its sources (spec §15.6). Lists of withheld items are *(triggered)* by the first external or partner recipient; until then nothing about withheld items is returned.
 
 A **context receipt** is written to the audit stream for **every disclosure** of entity content: `retrieve`, `GET /v1/items`, exports, calls to external processors, and channel output. It records the recipient, grant, purpose, returned refs with hashes, and transformations (summarized, redacted, generalized). Routing to a cheaper or faster processor never widens the candidate set or the recipients. Exports and channel output to external parties are also recorded as events referencing their context receipts (spec §31.2); routine calls to permitted processors stay in the audit stream.
 

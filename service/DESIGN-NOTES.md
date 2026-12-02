@@ -41,6 +41,8 @@ RA's guarantees, plus what is deferred. Section numbers refer to the RA.
    `keel://system/actor/<id>`, `keel://system/checks/grounding`), never paths.
 10. **Proposals** live in the Knowledge zone (`keel://knowledge/pr_…`) as `repo/proposals/<id>.md`:
     YAML frontmatter (kind, target, base and proposed revision, author, state) plus the proposed body.
+    New proposals are stored with state `proposed` (the receipt word); proposals stored earlier as `open` are
+    reported and filtered as `proposed` without rewriting history (spec §20.2).
 11. **Derived.** `derived/status-index.json` (status of originals, rebuilt from acceptance events),
     `derived/health.json` (check results feeding `/v1/status`) and `derived/exports/<id>/` (export bundles).
     The retrieval index is built in memory per request; with v0 volumes this is cheap and always consistent.
@@ -133,6 +135,16 @@ RA's guarantees, plus what is deferred. Section numbers refer to the RA.
     `max_sensitivity`. `purpose` is required. Originals are `origin: external_untrusted` for all client uploads, regardless of an asserted `source.trust`; knowledge is `internal`. Results name open revision proposals
     (`open_proposals`) for an object, so the accepted revision is labelled as having a pending change. The
     answer's `sensitivity` is the most restrictive of the results. Nothing about withheld items is returned.
+32a. **Labels, not gates** (spec §20.2, §20.6, §21.4; Principle 29). `retrieve` and `GET /v1/items` also offer
+    undecided knowledge proposals (`knowledge_new`, `knowledge_revision`; status `proposed`, `deferred` or
+    `conflicted`) within the same read grants, as `kind: proposal` with `proposal_kind` and `target_ref`. An
+    open revision never replaces the accepted revision; the accepted object stays `accepted`. Every result
+    carries `origin_class` and `provenance` (`submitted_by`, `source`, `received_time`; for knowledge also
+    `accepted_by`, `accepted_from`). `origin_class` is set only from service-known data: `imported` for
+    intake-package originals, `authored` for knowledge written by a human, `generated` for knowledge written by
+    an agent runtime, otherwise `null`. `origin` (content trust) is unchanged. Rejected originals and
+    proposals are excluded unless `include_rejected` is true (retrieve body boolean, list query parameter); a
+    `status=rejected` filter alone does not include them. Exports and grounding checks are unchanged.
 33. **Context receipts** (audit `context_receipt`) are written for `retrieve`, `GET /v1/items/{ref}`,
     `GET /v1/items` (metadata only), `GET /v1/proposals` and exports: recipient, grant ids, purpose,
     operation, returned refs with SHA-256, transformations. No content.

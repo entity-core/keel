@@ -41,6 +41,17 @@ GOVERNANCE_EVENT_TYPES = {
 OUTCOMES = {"accepted": "item_accepted", "rejected": "item_rejected", "deferred": "item_deferred",
             "conflicted": "item_conflicted"}
 TEXT_TYPES = ("text/", "application/json", "application/yaml", "application/x-yaml")
+# One status vocabulary for proposals and knowledge (spec §20.2; acceptance outcomes §17.6). Proposals stored
+# by earlier versions say "open"; responses and filters read that as "proposed" without rewriting history.
+PROPOSED = "proposed"
+UNDECIDED = (PROPOSED, "open", "deferred")
+KNOWLEDGE_PROPOSALS = ("knowledge_new", "knowledge_revision")
+
+
+def public_status(state: str | None) -> str | None:
+    return PROPOSED if state == "open" else state
+
+
 FUNCTIONS = ["contract_service", "intake", "retrieval", "governance", "audit", "integrity_checks", "exports",
              "intake_packages", "enrichment", "channel_agent"]
 
@@ -402,12 +413,15 @@ class Service:
             pr = m.proposals().get(ident)
             if pr is None:
                 raise KeelError(404, "not_found")
-            meta, body = pr
-            return {"kind": "proposal", "ref": ref("knowledge", ident), "id": ident, "meta": meta,
-                    "collection": meta.get("collection"), "sensitivity": meta.get("sensitivity"),
-                    "status": meta["state"], "revision": meta.get("proposed_revision"), "body": body,
-                    "sha256": sha256_hex(body.encode())}
+            return self._proposal_item(ident, *pr)
         raise KeelError(404, "not_found")
+
+    @staticmethod
+    def _proposal_item(ident: str, meta: dict, body: str) -> dict:
+        return {"kind": "proposal", "ref": ref("knowledge", ident), "id": ident, "meta": meta,
+                "collection": meta.get("collection"), "sensitivity": meta.get("sensitivity"),
+                "status": public_status(meta["state"]), "revision": meta.get("proposed_revision"), "body": body,
+                "sha256": sha256_hex(body.encode())}
 
     def visible(self, m: SystemModel, p: Principal, item: dict, grants: list[Grant] | None = None) -> Grant | bool:
         """The grant that makes the item visible, True for system proposals visible by role, or False."""
@@ -438,6 +452,7 @@ class Service:
         view = {"ref": item["ref"], "id": item["id"], "kind": item["kind"], "collection": item["collection"],
                 "sensitivity": item["sensitivity"], "status": item["status"], "revision": item["revision"],
                 "sha256": item["sha256"]}
+        view.update(self.labels(item))
         if item["kind"] == "original":
             view.update(media_type=meta.get("media_type"), title=meta.get("title"), size=meta.get("size"),
                         source=meta.get("source"), source_original_time=meta.get("source_original_time"),
@@ -449,6 +464,8 @@ class Service:
                     view["content_base64"] = base64.b64encode(item["data"]).decode()
         else:
             view["metadata"] = {k: v for k, v in meta.items() if k not in ("id", "collection", "sensitivity")}
+            if "state" in view["metadata"]:
+                view["metadata"]["state"] = public_status(view["metadata"]["state"])
             if with_content:
                 view["content"] = item["body"]
         return view
@@ -476,14 +493,54 @@ class Service:
         items += [self.resolve(m, f"keel://originals/{o['id']}") for o in self.store.all_original_meta()]
         return items
 
+    def context_items(self, m: SystemModel, include_rejected: bool) -> list[dict]:
+        """Items offered to retrieve and list: accepted knowledge, originals and undecided knowledge proposals.
+
+        Contributions are visible at once but labelled with their status (spec §20.2, Principle 29). A proposal is
+        never returned as accepted content; an accepted proposal is represented by its knowledge object. Rejected
+        material stays stored and is offered only when the caller asks for it.
+        """
+        items = self.all_items(m)
+        for pid, (meta, body) in sorted(m.proposals().items()):
+            if meta.get("kind") in KNOWLEDGE_PROPOSALS and meta.get("state") != "accepted":
+                items.append(self._proposal_item(pid, meta, body))
+        return [i for i in items if include_rejected or i["status"] != "rejected"]
+
+    def labels(self, item: dict) -> dict:
+        """Status, origin class and provenance as separate properties (spec §20.2, §20.6, §21.4 origin_class).
+
+        `origin` remains the content-trust label for agents (Principle 28); `origin_class` is set only where the
+        service itself knows it, otherwise null.
+        """
+        meta = item["meta"]
+        if item["kind"] == "original":
+            return {"origin_class": "imported" if meta.get("intake_package") else None,
+                    "provenance": {"submitted_by": meta.get("received_by"), "source": meta.get("source"),
+                                   "received_time": meta.get("received_time"),
+                                   "intake_package": meta.get("intake_package")}}
+        if item["kind"] == "knowledge":
+            raw = self.model().files.get(f"proposals/{parse_ref(meta['accepted_from'])[1]}.md") \
+                if meta.get("accepted_from") else None
+            pr = split_frontmatter(raw.decode())[0] if raw is not None else {}
+            author, created = pr.get("author"), pr.get("created")
+            prov = {"submitted_by": author, "source": None, "received_time": created,
+                    "accepted_by": meta.get("accepted_by"), "accepted_from": meta.get("accepted_from")}
+        else:
+            author = meta.get("author")
+            prov = {"submitted_by": author, "source": None, "received_time": meta.get("created")}
+        types = {a.get("principal_type") for a in author or []}
+        cls = "authored" if types == {"human"} else "generated" if types == {"agent_runtime"} else None
+        return {"origin_class": cls, "provenance": prov}
+
     @coordinated
     def list_items(self, p: Principal, rid: str, collection: str | None, status: str | None,
-                   cursor: str | None, limit: int) -> dict:
+                   cursor: str | None, limit: int, include_rejected: bool = False) -> dict:
         self.require_context_health(p)
         m = self.model()
         grants = self.grants_for(m, p, "read")
+        status = public_status(status)
         out, used = [], []
-        for item in self.all_items(m):
+        for item in self.context_items(m, include_rejected):
             if collection and item["collection"] != collection:
                 continue
             if status and item["status"] != status:
@@ -523,6 +580,9 @@ class Service:
                 if item["status"] != "accepted":
                     continue
                 text = f"{item['meta'].get('title', '')}\n{item['meta'].get('summary', '')}\n{item['body']}"
+            elif item["kind"] == "proposal" and item["meta"].get("kind") in KNOWLEDGE_PROPOSALS:
+                om = item["meta"].get("object_metadata") or {}
+                text = f"{om.get('title', '')}\n{om.get('summary', '')}\n{item['body']}"
             elif item["kind"] == "original" and (item["meta"].get("media_type") or "").startswith(TEXT_TYPES):
                 text = f"{item['meta'].get('title') or ''}\n" + item["data"].decode("utf-8", errors="replace")
             else:
@@ -545,7 +605,7 @@ class Service:
             raise KeelError(400, "unknown_sensitivity")
         # The candidate set is fixed by the grants before ranking; nothing widens it (RA §5.5).
         candidates, granted = [], {}
-        for item in self.all_items(m):
+        for item in self.context_items(m, body.get("include_rejected") is True):
             if cap is not None and m.sensitivity_rank(item["sensitivity"]) > m.sensitivity_rank(cap):
                 continue
             g = self.visible(m, p, item, grants)
@@ -558,19 +618,22 @@ class Service:
         ranked, docs = self.search(m, question, candidates, limit)
         open_revs = defaultdict(list)
         for pid, (meta, _) in m.proposals().items():
-            if meta["kind"] == "knowledge_revision" and meta["state"] in ("open", "deferred"):
+            if meta["kind"] == "knowledge_revision" and meta["state"] in UNDECIDED:
                 if self.visible(m, p, self.resolve(m, ref("knowledge", pid)), grants):
                     open_revs[meta["target_ref"]].append(ref("knowledge", pid))
         results = []
         for item, score in ranked:
             meta = item["meta"]
             results.append({
-                "ref": item["ref"], "status": item["status"], "revision": item["revision"],
+                "ref": item["ref"], "kind": item["kind"], "status": item["status"], "revision": item["revision"],
                 "excerpt": excerpt(docs[item["ref"]], question), "score": round(score, 4),
                 "source_refs": list(meta.get("related_sources", [])) if item["kind"] == "knowledge" else [],
                 "sensitivity": item["sensitivity"],
                 "origin": "internal" if item["kind"] == "knowledge" else meta.get("origin", "external_untrusted"),
                 "open_proposals": open_revs.get(item["ref"], []),
+                **({"proposal_kind": meta["kind"], "target_ref": meta.get("target_ref")}
+                   if item["kind"] == "proposal" else {}),
+                **self.labels(item),
             })
         crid = self.context_receipt(p, rid, purpose, [i for i, _ in ranked], [granted[i["ref"]] for i, _ in ranked],
                                     ["excerpted"], "retrieve")
@@ -696,7 +759,7 @@ class Service:
             meta["title"] = body["title"]
         ko, pr = new_id("ko"), new_id("pr")
         return self._write_knowledge_proposal(p, rid, idem, g, pr, "knowledge_new", ref("knowledge", ko),
-                                              collection, sensitivity, None, meta, text, "open")
+                                              collection, sensitivity, None, meta, text, PROPOSED)
 
     def knowledge_update(self, p: Principal, ko_id: str, body: dict, rid: str, idem: str) -> dict:
         m = self.model()
@@ -718,7 +781,7 @@ class Service:
         stale = base != item["revision"]
         return self._write_knowledge_proposal(p, rid, idem, g, new_id("pr"), "knowledge_revision", item["ref"],
                                               item["collection"], sensitivity, base, merged, text,
-                                              "conflicted" if stale else "open", current_revision=item["revision"])
+                                              "conflicted" if stale else PROPOSED, current_revision=item["revision"])
 
     def _write_knowledge_proposal(self, p, rid, idem, g, pr, kind, target_ref, collection, sensitivity, base,
                                   meta, text, state, current_revision=None) -> dict:
@@ -752,7 +815,7 @@ class Service:
         if bool(target) == bool(decision):
             raise KeelError(400, "invalid_request", "target_ref_xor_decision")
         pr = new_id("pr")
-        pmeta = {"id": pr, "state": "open", "author": p.actors("author"), "author_subject": p.subject,
+        pmeta = {"id": pr, "state": PROPOSED, "author": p.actors("author"), "author_subject": p.subject,
                  "created": utc_now(), "rationale": body.get("rationale"),
                  "evidence_refs": list(body.get("evidence_refs", [])), "request": body}
         grant_id, sensitivity, collection, text = None, None, None, ""
@@ -818,6 +881,7 @@ class Service:
         self.require_context_health(p)
         m = self.model()
         grants = self.grants_for(m, p, "read")
+        state = public_status(state)
         out, used, listed = [], [], []
         for pid in sorted(m.proposals()):
             item = self.resolve(m, f"keel://knowledge/{pid}")
@@ -827,7 +891,7 @@ class Service:
             if not g:
                 continue
             meta = item["meta"]
-            out.append({"ref": item["ref"], "kind": meta["kind"], "state": meta["state"],
+            out.append({"ref": item["ref"], "kind": meta["kind"], "state": item["status"],
                         "target_ref": meta.get("target_ref"), "collection": meta.get("collection"),
                         "base_revision": meta.get("base_revision"), "proposed_revision": meta.get("proposed_revision"),
                         "author": meta.get("author"), "created": meta.get("created"),
@@ -862,7 +926,7 @@ class Service:
                                                   if m.collections[item["collection"]].get("authoritative_source") != "entity_keel" else None))
             return self.receipt(ev, [item["ref"]], outcome, self._readback_request(line), rid)
         meta = item["meta"]
-        if meta["state"] not in ("open", "deferred"):
+        if meta["state"] not in UNDECIDED:
             raise KeelError(409, "conflict", "proposal_closed")
         if revision != meta.get("proposed_revision"):
             raise KeelError(409, "conflict", "revision_mismatch")

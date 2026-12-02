@@ -103,8 +103,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/v1/items")
     def list_items(request: Request, p: Principal = Depends(principal), collection: str | None = None,
-                   status: str | None = None, cursor: str | None = None, limit: int = Query(100, ge=1, le=1000)):
-        return service.list_items(p, request.state.rid, collection, status, cursor, limit)
+                   status: str | None = None, cursor: str | None = None, limit: int = Query(100, ge=1, le=1000),
+                   include_rejected: bool = False):
+        return service.list_items(p, request.state.rid, collection, status, cursor, limit, include_rejected)
 
     @app.get("/v1/items/{item_ref:path}")
     def get_item(request: Request, item_ref: str, p: Principal = Depends(principal)):

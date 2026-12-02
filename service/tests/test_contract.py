@@ -171,7 +171,8 @@ def test_client_cannot_set_status(keel):
 def test_unaccepted_knowledge_is_not_retrieved_as_accepted(keel):
     keel.post("/v1/knowledge", keel.agent, {"collection": "col_product", "content": "zebracorn proposal"})
     r = keel.post("/v1/retrieve", keel.a, {"question": "zebracorn", "purpose": "test"})
-    assert r.json()["results"] == []
+    # Visible at once, labelled with its status, never as accepted (spec §20.2, RA §3.7).
+    assert [(x["kind"], x["status"]) for x in r.json()["results"]] == [("proposal", "proposed")]
 
 
 # ----------------------------------------------------------------------------- events
