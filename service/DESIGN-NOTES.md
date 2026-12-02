@@ -156,7 +156,16 @@ RA's guarantees, plus what is deferred. Section numbers refer to the RA.
     `PROPOSAL_INDEX_CHARS = 20_000` characters of title + summary + body of each; the response reports
     `proposal_candidates: {cap, truncated}`. Bodies stay stored in full. *Pre-existing, not changed here:*
     retrieve, list and get run inside the single global write lock (`@coordinated`, `Store.write_lock`), so
-    retrieval work still serializes other operations; originals are still read in full for ranking.
+    retrieval work still serializes other operations; originals are still read in full for ranking; and a
+    cold model load (`Store.snapshot()`, on the first request after a new commit) reads every repository
+    blob into memory, hidden proposal bodies included. That is architectural and not changed here: no body
+    is decoded, hashed, indexed or returned before the caller's visibility is decided.
+    The same header-first rule applies to `GET /v1/proposals` and to get-by-ref of a proposal (and every
+    path through `get_visible`): a proposal the caller cannot see is `404`, exactly like an unknown ref.
+    A proposal file without `---` framing, with unreadable YAML, or without a string `id` (matching its file
+    name) and `state` is damaged: it is left out of list, retrieve and `/v1/proposals`, is `404` on get, and is
+    reported under `problems.proposals` by the storage integrity check (RA §6). Exports still read proposals
+    through `SystemModel.proposals()` and are unchanged.
 33. **Context receipts** (audit `context_receipt`) are written for `retrieve`, `GET /v1/items/{ref}`,
     `GET /v1/items` (metadata only), `GET /v1/proposals` and exports: recipient, grant ids, purpose,
     operation, returned refs with SHA-256, transformations. No content.

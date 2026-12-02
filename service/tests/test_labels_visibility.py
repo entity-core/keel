@@ -204,3 +204,52 @@ def test_proposals_carry_authoritative_top_level_origin(keel):
     assert hit["ref"] == pr and hit["origin"] == "external_untrusted"
     item = keel.accepted_knowledge("Accepted okapi fact.\n")
     assert item["origin"] == "internal" and _listed(keel, keel.agent)[item["ref"]]["origin"] == "internal"
+
+
+# ----------------------------------------------------------------------------- verification round R1, R2
+def test_get_and_proposals_list_are_header_first(keel, monkeypatch):
+    import keel.service as svc
+
+    hidden = keel.post("/v1/knowledge", keel.a, {"collection": "col_board", "content": "dugong hidden body",
+                                                 "sensitivity": "confidential"}).json()["refs"][1]
+    hid = hidden.rsplit("/", 1)[1]
+    resolved, hashed = [], []
+    real_hash, real_resolve = svc.sha256_hex, svc.Service.resolve
+    monkeypatch.setattr(svc, "sha256_hex", lambda data: hashed.append(bytes(data)) or real_hash(data))
+    monkeypatch.setattr(svc.Service, "resolve", lambda self, m, t: resolved.append(t) or real_resolve(self, m, t))
+    unknown = keel.get("/v1/items/pr_00000000000000000000", keel.agent)
+    got = keel.get(f"/v1/items/{hid}", keel.agent)
+    assert got.status_code == unknown.status_code == 404
+    assert {k: v for k, v in got.json().items() if k != "request_id"} == \
+        {k: v for k, v in unknown.json().items() if k != "request_id"}
+    listed = keel.get("/v1/proposals", keel.agent).json()["proposals"]
+    assert hidden not in {x["ref"] for x in listed}
+    assert not any(hid in t for t in resolved)
+    assert not any(b"dugong hidden body" in h for h in hashed)
+    # authorized callers see the same as before: full content on get, the proposal in the review queue
+    full = keel.get(f"/v1/items/{hid}", keel.a).json()
+    assert full["content"] == "dugong hidden body" and full["status"] == "proposed"
+    assert hidden in {x["ref"] for x in keel.get("/v1/proposals", keel.a).json()["proposals"]}
+
+
+def test_damaged_proposals_are_handled_consistently(keel):
+    from keel import checks
+
+    refs = [keel.post("/v1/knowledge", keel.a, {"collection": "col_product",
+                                                "content": f"tapir damaged {n}"}).json()["refs"][1] for n in range(2)]
+    good = keel.post("/v1/knowledge", keel.a, {"collection": "col_product", "content": "tapir intact"}).json()["refs"][1]
+    paths = [_proposal_file(keel, r)[0] for r in refs]
+    no_state_meta, body = split_frontmatter(_proposal_file(keel, refs[0])[1].decode())
+    no_state_meta.pop("state")
+    with keel.service.store.write_lock():
+        keel.service.store.commit({paths[0]: join_frontmatter(no_state_meta, body).encode(),
+                                   paths[1]: b"tapir damaged 1 without framing\n"}, "damage")
+    for token in (keel.a, keel.agent):
+        assert {x["ref"] for x in _retrieve(keel, token, "tapir")} == {good}
+        assert not set(refs) & set(_listed(keel, token)) and good in _listed(keel, token)
+        queue = keel.get("/v1/proposals", token)
+        assert queue.status_code == 200 and not set(refs) & {x["ref"] for x in queue.json()["proposals"]}
+        for r in refs:
+            assert keel.get(f"/v1/items/{r.rsplit('/', 1)[1]}", token).status_code == 404
+    result = checks.check_storage(keel.service, record=False)
+    assert result["passed"] is False and result["problems"]["proposals"] == sorted(paths)

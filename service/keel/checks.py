@@ -70,7 +70,8 @@ def check_storage(service: Service, record: bool = True, require_completed=True)
     problems = {"events": st.events.verify_authenticated() + st.events.verify_anchors(st.signer, require_completed),
                 "audit": st.audit.verify_authenticated() + st.audit.verify_anchors(st.signer, require_completed),
                 "originals": st.scrub_originals(),
-                "foreign_commits": st.foreign_commits() if st.repo_exists() else []}
+                "foreign_commits": st.foreign_commits() if st.repo_exists() else [],
+                "proposals": service.damaged_proposals(service.model()) if st.repo_exists() else []}
     ok = not any(problems.values())
     if record:
         service.set_health("audit", ok, {k: len(v) for k, v in problems.items()})

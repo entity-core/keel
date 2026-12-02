@@ -57,15 +57,27 @@ def public_status(state: str | None) -> str | None:
     return PROPOSED if state == "open" else state
 
 
-def _proposal_header(data: bytes) -> tuple[dict, int] | None:
-    """Frontmatter of a stored proposal and the offset of its body, without decoding the body."""
+def _proposal_header(data: bytes, ident: str | None = None) -> tuple[dict, int] | None:
+    """Frontmatter of a stored proposal and the offset of its body, without decoding the body.
+
+    None means the file is damaged: no `---` framing, unreadable YAML, or no string `id` (matching the file
+    name) and `state`. Every read path treats a damaged proposal the same way: not listed, not retrieved, 404
+    on get, and reported by the storage integrity check (`damaged_proposals`).
+    """
     if not data.startswith(b"---\n"):
         return None
     end = data.find(b"\n---\n", 4)
     if end < 0:
         return None
-    meta = safe_yaml(data[4:end].decode())
-    return (meta, end + 5) if isinstance(meta, dict) else None
+    try:
+        meta = safe_yaml(data[4:end].decode())
+    except (KeelError, UnicodeDecodeError):
+        return None
+    if not isinstance(meta, dict) or not isinstance(meta.get("id"), str) or not isinstance(meta.get("state"), str):
+        return None
+    if ident is not None and meta["id"] != ident:
+        return None
+    return meta, end + 5
 
 
 FUNCTIONS = ["contract_service", "intake", "retrieval", "governance", "audit", "integrity_checks", "exports",
@@ -426,10 +438,12 @@ class Service:
                     "status": meta["status"], "revision": meta["revision"], "body": body,
                     "sha256": sha256_hex(body.encode())}
         if zone == "knowledge" and ident.startswith("pr_"):
-            pr = m.proposals().get(ident)
-            if pr is None:
+            data = m.files.get(f"proposals/{ident}.md")
+            head = _proposal_header(data, ident) if data is not None else None
+            if head is None:
                 raise KeelError(404, "not_found")
-            return self._proposal_item(ident, *pr)
+            meta, offset = head
+            return self._proposal_item(ident, meta, data[offset:].decode())
         raise KeelError(404, "not_found")
 
     @staticmethod
@@ -453,6 +467,12 @@ class Service:
 
     def get_visible(self, m: SystemModel, p: Principal, target: str) -> tuple[dict, Grant | bool]:
         try:
+            zone, ident = parse_ref(target)
+            if zone == "knowledge" and ident.startswith("pr_"):
+                # Proposals: decide visibility from the header before the body is decoded or hashed.
+                head = self.proposal_header_item(m, f"proposals/{ident}.md")
+                if head is None or not self.visible(m, p, head):
+                    raise KeelError(404, "not_found")
             item = self.resolve(m, target)
         except KeelError as e:
             if e.status == 400:
@@ -509,19 +529,30 @@ class Service:
         items += [self.resolve(m, f"keel://originals/{o['id']}") for o in self.store.all_original_meta()]
         return items
 
+    @staticmethod
+    def _proposal_paths(m: SystemModel) -> list[str]:
+        return sorted(k for k in m.files if k.startswith("proposals/") and k.endswith(".md"))
+
+    @staticmethod
+    def proposal_header_item(m: SystemModel, path: str) -> dict | None:
+        """Header-only proposal item (no body, no hash) for visibility checks; None if absent or damaged."""
+        data = m.files.get(path)
+        head = _proposal_header(data, path.removeprefix("proposals/").removesuffix(".md")) \
+            if data is not None else None
+        if head is None:
+            return None
+        meta = head[0]
+        return {"kind": "proposal", "ref": ref("knowledge", meta["id"]), "id": meta["id"], "meta": meta,
+                "collection": meta.get("collection"), "sensitivity": meta.get("sensitivity"),
+                "status": public_status(meta["state"]), "revision": meta.get("proposed_revision"), "_path": path}
+
     def proposal_headers(self, m: SystemModel) -> list[dict]:
-        """Header-only proposal items (no body, no hash), sorted by id, for visibility checks."""
-        out = []
-        for path in sorted(k for k in m.files if k.startswith("proposals/") and k.endswith(".md")):
-            head = _proposal_header(m.files[path])
-            if head is None:
-                continue
-            meta, _ = head
-            out.append({"kind": "proposal", "ref": ref("knowledge", meta["id"]), "id": meta["id"], "meta": meta,
-                        "collection": meta.get("collection"), "sensitivity": meta.get("sensitivity"),
-                        "status": public_status(meta.get("state")), "revision": meta.get("proposed_revision"),
-                        "_path": path})
-        return out
+        """Header-only items of all undamaged proposals, sorted by id."""
+        return [h for h in map(lambda path: self.proposal_header_item(m, path), self._proposal_paths(m)) if h]
+
+    def damaged_proposals(self, m: SystemModel) -> list[str]:
+        """Proposal files no read path can use (storage integrity check, RA §6)."""
+        return [path for path in self._proposal_paths(m) if self.proposal_header_item(m, path) is None]
 
     @staticmethod
     def _materialize_proposal(m: SystemModel, item: dict) -> dict:
@@ -947,8 +978,8 @@ class Service:
         grants = self.grants_for(m, p, "read")
         state = public_status(state)
         out, used, listed = [], [], []
-        for pid in sorted(m.proposals()):
-            item = self.resolve(m, f"keel://knowledge/{pid}")
+        for item in self.proposal_headers(m):  # header-first: hidden proposal bodies are never decoded
+            pid = item["id"]
             if state and item["status"] != state:
                 continue
             g = self.visible(m, p, item, grants)
