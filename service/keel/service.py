@@ -41,15 +41,31 @@ GOVERNANCE_EVENT_TYPES = {
 OUTCOMES = {"accepted": "item_accepted", "rejected": "item_rejected", "deferred": "item_deferred",
             "conflicted": "item_conflicted"}
 TEXT_TYPES = ("text/", "application/json", "application/yaml", "application/x-yaml")
-# One status vocabulary for proposals and knowledge (spec §20.2; acceptance outcomes §17.6). Proposals stored
-# by earlier versions say "open"; responses and filters read that as "proposed" without rewriting history.
+# One status vocabulary for proposals and knowledge (spec §20.2; acceptance outcomes §17.6). The service
+# produces proposed, accepted, rejected, deferred and conflicted; the spec's reviewed, superseded, stale and
+# disputed are vocabulary it does not produce yet. Proposals stored by earlier versions say "open"; responses
+# and filters read that as "proposed" without rewriting history.
 PROPOSED = "proposed"
 UNDECIDED = (PROPOSED, "open", "deferred")
 KNOWLEDGE_PROPOSALS = ("knowledge_new", "knowledge_revision")
+# Bounds on the work retrieval adds for proposals while it holds the write lock (security review S1).
+PROPOSAL_INDEX_CHARS = 20_000      # title + summary + body characters of one proposal that are indexed
+RETRIEVE_PROPOSAL_CAP = 200        # visible proposals considered per retrieval, newest first
 
 
 def public_status(state: str | None) -> str | None:
     return PROPOSED if state == "open" else state
+
+
+def _proposal_header(data: bytes) -> tuple[dict, int] | None:
+    """Frontmatter of a stored proposal and the offset of its body, without decoding the body."""
+    if not data.startswith(b"---\n"):
+        return None
+    end = data.find(b"\n---\n", 4)
+    if end < 0:
+        return None
+    meta = safe_yaml(data[4:end].decode())
+    return (meta, end + 5) if isinstance(meta, dict) else None
 
 
 FUNCTIONS = ["contract_service", "intake", "retrieval", "governance", "audit", "integrity_checks", "exports",
@@ -447,16 +463,16 @@ class Service:
             raise KeelError(404, "not_found")  # unknown or not visible: indistinguishable (RA §5.7)
         return item, g
 
-    def item_view(self, item: dict, with_content: bool) -> dict:
+    def item_view(self, m: SystemModel, item: dict, with_content: bool) -> dict:
         meta = item["meta"]
         view = {"ref": item["ref"], "id": item["id"], "kind": item["kind"], "collection": item["collection"],
                 "sensitivity": item["sensitivity"], "status": item["status"], "revision": item["revision"],
-                "sha256": item["sha256"]}
-        view.update(self.labels(item))
+                "sha256": item["sha256"], "origin": self.trust_origin(item)}
+        view.update(self.labels(m, item))
         if item["kind"] == "original":
             view.update(media_type=meta.get("media_type"), title=meta.get("title"), size=meta.get("size"),
                         source=meta.get("source"), source_original_time=meta.get("source_original_time"),
-                        received_time=meta.get("received_time"), origin=meta.get("origin"))
+                        received_time=meta.get("received_time"))
             if with_content:
                 if (meta.get("media_type") or "").startswith(TEXT_TYPES):
                     view["content"] = item["data"].decode("utf-8", errors="replace")
@@ -475,7 +491,7 @@ class Service:
         self.require_context_health(p)
         m = self.model()
         item, g = self.get_visible(m, p, target)
-        view = self.item_view(item, with_content=True)
+        view = self.item_view(m, item, with_content=True)
         view["authority"] = self.authority_of(m, item)
         view["context_receipt_id"] = self.context_receipt(
             p, rid, None, [item], [g.id] if isinstance(g, Grant) else [], ["none"], "items.get")
@@ -493,20 +509,72 @@ class Service:
         items += [self.resolve(m, f"keel://originals/{o['id']}") for o in self.store.all_original_meta()]
         return items
 
-    def context_items(self, m: SystemModel, include_rejected: bool) -> list[dict]:
-        """Items offered to retrieve and list: accepted knowledge, originals and undecided knowledge proposals.
+    def proposal_headers(self, m: SystemModel) -> list[dict]:
+        """Header-only proposal items (no body, no hash), sorted by id, for visibility checks."""
+        out = []
+        for path in sorted(k for k in m.files if k.startswith("proposals/") and k.endswith(".md")):
+            head = _proposal_header(m.files[path])
+            if head is None:
+                continue
+            meta, _ = head
+            out.append({"kind": "proposal", "ref": ref("knowledge", meta["id"]), "id": meta["id"], "meta": meta,
+                        "collection": meta.get("collection"), "sensitivity": meta.get("sensitivity"),
+                        "status": public_status(meta.get("state")), "revision": meta.get("proposed_revision"),
+                        "_path": path})
+        return out
 
-        Contributions are visible at once but labelled with their status (spec §20.2, Principle 29). A proposal is
-        never returned as accepted content; an accepted proposal is represented by its knowledge object. Rejected
-        material stays stored and is offered only when the caller asks for it.
+    @staticmethod
+    def _materialize_proposal(m: SystemModel, item: dict) -> dict:
+        """Hash the body and keep a bounded excerpt for indexing; only for proposals already found visible."""
+        data = m.files[item["_path"]]
+        offset = _proposal_header(data)[1]
+        body = data[offset:]
+        om = item["meta"].get("object_metadata") or {}
+        head = f"{om.get('title', '')}\n{om.get('summary', '')}\n"
+        text = head + body[:PROPOSAL_INDEX_CHARS * 4].decode("utf-8", errors="ignore")
+        return dict(item, sha256=sha256_hex(body), index_text=text[:PROPOSAL_INDEX_CHARS])
+
+    def context_items(self, m: SystemModel, p: Principal, grants: list[Grant], include_rejected: bool,
+                      max_sensitivity: str | None = None,
+                      proposal_cap: int | None = None) -> tuple[list[tuple[dict, Grant]], bool]:
+        """Visible items offered to retrieve and list, with the grant that makes each visible.
+
+        Accepted knowledge, originals and undecided knowledge proposals. Contributions are visible at once but
+        labelled with their status (spec §20.2, Principle 29). A proposal is never returned as accepted content;
+        an accepted proposal is represented by its knowledge object. Rejected material stays stored and is
+        offered only when the caller asks for it. Proposal visibility is decided from the header before any
+        body is read or hashed; with `proposal_cap`, only the newest visible proposals are kept and the second
+        return value reports whether that truncated the candidates.
         """
-        items = self.all_items(m)
-        for pid, (meta, body) in sorted(m.proposals().items()):
-            if meta.get("kind") in KNOWLEDGE_PROPOSALS and meta.get("state") != "accepted":
-                items.append(self._proposal_item(pid, meta, body))
-        return [i for i in items if include_rejected or i["status"] != "rejected"]
+        def allowed(item):
+            if not include_rejected and item["status"] == "rejected":
+                return None
+            if max_sensitivity is not None and \
+                    m.sensitivity_rank(item["sensitivity"]) > m.sensitivity_rank(max_sensitivity):
+                return None
+            return self.visible(m, p, item, grants) or None
 
-    def labels(self, item: dict) -> dict:
+        out = [(i, g) for i in self.all_items(m) if (g := allowed(i))]
+        props = [(h, g) for h in self.proposal_headers(m)
+                 if h["meta"].get("kind") in KNOWLEDGE_PROPOSALS and h["meta"].get("state") != "accepted"
+                 and (g := allowed(h))]
+        truncated = proposal_cap is not None and len(props) > proposal_cap
+        if truncated:
+            props = sorted(props, key=lambda x: (str(x[0]["meta"].get("created") or ""), x[0]["id"]),
+                           reverse=True)[:proposal_cap]
+        out += [(self._materialize_proposal(m, h), g) for h, g in props]
+        return out, truncated
+
+    @staticmethod
+    def trust_origin(item: dict) -> str:
+        """Service-authoritative content-trust label (Principle 28). Never read from client metadata."""
+        if item["kind"] == "knowledge":
+            return "internal"
+        if item["kind"] == "original":
+            return item["meta"].get("origin") or "external_untrusted"
+        return "external_untrusted"
+
+    def labels(self, m: SystemModel, item: dict) -> dict:
         """Status, origin class and provenance as separate properties (spec §20.2, §20.6, §21.4 origin_class).
 
         `origin` remains the content-trust label for agents (Principle 28); `origin_class` is set only where the
@@ -519,9 +587,10 @@ class Service:
                                    "received_time": meta.get("received_time"),
                                    "intake_package": meta.get("intake_package")}}
         if item["kind"] == "knowledge":
-            raw = self.model().files.get(f"proposals/{parse_ref(meta['accepted_from'])[1]}.md") \
+            raw = m.files.get(f"proposals/{parse_ref(meta['accepted_from'])[1]}.md") \
                 if meta.get("accepted_from") else None
-            pr = split_frontmatter(raw.decode())[0] if raw is not None else {}
+            head = _proposal_header(raw) if raw is not None else None
+            pr = head[0] if head else {}
             author, created = pr.get("author"), pr.get("created")
             prov = {"submitted_by": author, "source": None, "received_time": created,
                     "accepted_by": meta.get("accepted_by"), "accepted_from": meta.get("accepted_from")}
@@ -540,15 +609,13 @@ class Service:
         grants = self.grants_for(m, p, "read")
         status = public_status(status)
         out, used = [], []
-        for item in self.context_items(m, include_rejected):
+        for item, g in self.context_items(m, p, grants, include_rejected)[0]:
             if collection and item["collection"] != collection:
                 continue
             if status and item["status"] != status:
                 continue
-            g = self.visible(m, p, item, grants)
-            if g:
-                out.append(item)
-                used.append(g.id)
+            out.append(item)
+            used.append(g.id)
         try:
             start = int(base64.urlsafe_b64decode(cursor.encode()).decode()) if cursor else 0
         except ValueError as exc:
@@ -556,7 +623,7 @@ class Service:
         page = out[start:start + limit]
         nxt = base64.urlsafe_b64encode(str(start + limit).encode()).decode() if start + limit < len(out) else None
         crid = self.context_receipt(p, rid, None, page, used, ["metadata_only"], "items.list")
-        return {"items": [self.item_view(i, with_content=False) for i in page], "next_cursor": nxt,
+        return {"items": [self.item_view(m, i, with_content=False) for i in page], "next_cursor": nxt,
                 "context_receipt_id": crid, "request_id": rid}
 
     # ================================================================== retrieve
@@ -580,9 +647,8 @@ class Service:
                 if item["status"] != "accepted":
                     continue
                 text = f"{item['meta'].get('title', '')}\n{item['meta'].get('summary', '')}\n{item['body']}"
-            elif item["kind"] == "proposal" and item["meta"].get("kind") in KNOWLEDGE_PROPOSALS:
-                om = item["meta"].get("object_metadata") or {}
-                text = f"{om.get('title', '')}\n{om.get('summary', '')}\n{item['body']}"
+            elif item["kind"] == "proposal" and "index_text" in item:
+                text = item["index_text"]  # already bounded to PROPOSAL_INDEX_CHARS
             elif item["kind"] == "original" and (item["meta"].get("media_type") or "").startswith(TEXT_TYPES):
                 text = f"{item['meta'].get('title') or ''}\n" + item["data"].decode("utf-8", errors="replace")
             else:
@@ -604,23 +670,20 @@ class Service:
         if cap is not None and cap not in m.sensitivity_levels:
             raise KeelError(400, "unknown_sensitivity")
         # The candidate set is fixed by the grants before ranking; nothing widens it (RA §5.5).
-        candidates, granted = [], {}
-        for item in self.context_items(m, body.get("include_rejected") is True):
-            if cap is not None and m.sensitivity_rank(item["sensitivity"]) > m.sensitivity_rank(cap):
-                continue
-            g = self.visible(m, p, item, grants)
-            if g:
-                candidates.append(item)
-                granted[item["ref"]] = g.id
+        visible, truncated = self.context_items(m, p, grants, body.get("include_rejected") is True, cap,
+                                                RETRIEVE_PROPOSAL_CAP)
+        candidates = [i for i, _ in visible]
+        granted = {i["ref"]: g.id for i, g in visible}
         limit = body.get("limit", 10)
         if not isinstance(limit, int) or not 1 <= limit <= 100:
             raise KeelError(400, "invalid_request", "limit_out_of_range")
         ranked, docs = self.search(m, question, candidates, limit)
         open_revs = defaultdict(list)
-        for pid, (meta, _) in m.proposals().items():
-            if meta["kind"] == "knowledge_revision" and meta["state"] in UNDECIDED:
-                if self.visible(m, p, self.resolve(m, ref("knowledge", pid)), grants):
-                    open_revs[meta["target_ref"]].append(ref("knowledge", pid))
+        for h in self.proposal_headers(m):
+            meta = h["meta"]
+            if meta.get("kind") == "knowledge_revision" and meta.get("state") in UNDECIDED:
+                if self.visible(m, p, h, grants):
+                    open_revs[meta["target_ref"]].append(h["ref"])
         results = []
         for item, score in ranked:
             meta = item["meta"]
@@ -629,15 +692,16 @@ class Service:
                 "excerpt": excerpt(docs[item["ref"]], question), "score": round(score, 4),
                 "source_refs": list(meta.get("related_sources", [])) if item["kind"] == "knowledge" else [],
                 "sensitivity": item["sensitivity"],
-                "origin": "internal" if item["kind"] == "knowledge" else meta.get("origin", "external_untrusted"),
+                "origin": self.trust_origin(item),
                 "open_proposals": open_revs.get(item["ref"], []),
                 **({"proposal_kind": meta["kind"], "target_ref": meta.get("target_ref")}
                    if item["kind"] == "proposal" else {}),
-                **self.labels(item),
+                **self.labels(m, item),
             })
         crid = self.context_receipt(p, rid, purpose, [i for i, _ in ranked], [granted[i["ref"]] for i, _ in ranked],
                                     ["excerpted"], "retrieve")
         return {"results": results, "sensitivity": m.most_restrictive([r["sensitivity"] for r in results]),
+                "proposal_candidates": {"cap": RETRIEVE_PROPOSAL_CAP, "truncated": truncated},
                 "context_receipt_id": crid, "request_id": rid}
 
     # ================================================================== ingest

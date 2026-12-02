@@ -145,6 +145,18 @@ RA's guarantees, plus what is deferred. Section numbers refer to the RA.
     an agent runtime, otherwise `null`. `origin` (content trust) is unchanged. Rejected originals and
     proposals are excluded unless `include_rejected` is true (retrieve body boolean, list query parameter); a
     `status=rejected` filter alone does not include them. Exports and grounding checks are unchanged.
+    Proposals carry top-level `origin: external_untrusted` on list, get and retrieve; only that top-level
+    field is authoritative, and an `origin` in client metadata (`metadata.object_metadata`) is data. Their
+    `source_refs` is `[]`. For knowledge, `provenance.received_time` is the accepted proposal's `created`.
+    The service produces `proposed`, `accepted`, `rejected`, `deferred` and `conflicted`; spec §20.2
+    `reviewed`, `superseded`, `stale` and `disputed` are not produced yet.
+32b. **Bounded proposal work** (security review S1). Proposal visibility is decided from the frontmatter
+    alone; a body is read and hashed only after the caller's grants make it visible. Retrieval keeps the
+    newest `RETRIEVE_PROPOSAL_CAP = 200` visible proposals (by `created`) and indexes only the first
+    `PROPOSAL_INDEX_CHARS = 20_000` characters of title + summary + body of each; the response reports
+    `proposal_candidates: {cap, truncated}`. Bodies stay stored in full. *Pre-existing, not changed here:*
+    retrieve, list and get run inside the single global write lock (`@coordinated`, `Store.write_lock`), so
+    retrieval work still serializes other operations; originals are still read in full for ranking.
 33. **Context receipts** (audit `context_receipt`) are written for `retrieve`, `GET /v1/items/{ref}`,
     `GET /v1/items` (metadata only), `GET /v1/proposals` and exports: recipient, grant ids, purpose,
     operation, returned refs with SHA-256, transformations. No content.

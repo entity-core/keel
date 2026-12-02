@@ -140,3 +140,67 @@ def test_origin_class_and_provenance_of_originals(keel):
     assert listed[imported]["origin_class"] == "imported" and listed[imported]["origin"] == "external_untrusted"
     assert listed[imported]["provenance"]["intake_package"] == "pkg-drive-2026-11"
     assert listed[oid]["origin_class"] is None
+
+
+# ----------------------------------------------------------------------------- security review S1, S2
+def test_hidden_proposal_body_is_never_read_or_hashed(keel, monkeypatch):
+    import keel.service as svc
+
+    hidden = keel.post("/v1/knowledge", keel.a, {"collection": "col_board", "content": "narwhal hidden body",
+                                                 "sensitivity": "confidential"}).json()["refs"][1]
+    shown = keel.post("/v1/knowledge", keel.agent, {"collection": "col_product",
+                                                    "content": "narwhal shown body"}).json()["refs"][1]
+    materialized, hashed, resolved = [], [], []
+    real_mat, real_hash, real_resolve = svc.Service._materialize_proposal, svc.sha256_hex, svc.Service.resolve
+    monkeypatch.setattr(svc.Service, "_materialize_proposal",
+                        staticmethod(lambda m, item: materialized.append(item["ref"]) or real_mat(m, item)))
+    monkeypatch.setattr(svc, "sha256_hex", lambda data: hashed.append(bytes(data)) or real_hash(data))
+    monkeypatch.setattr(svc.Service, "resolve", lambda self, m, t: resolved.append(t) or real_resolve(self, m, t))
+    hits = _retrieve(keel, keel.agent, "narwhal")
+    listed = _listed(keel, keel.agent)
+    assert [h["ref"] for h in hits] == [shown] and shown in listed and hidden not in listed
+    assert shown in materialized and hidden not in materialized
+    assert not any(b"narwhal hidden body" in h for h in hashed)
+    assert not any(hidden.rsplit("/", 1)[1] in t for t in resolved)
+
+
+def test_proposal_index_is_bounded(keel):
+    from keel.service import PROPOSAL_INDEX_CHARS
+
+    filler = "lorem " * (PROPOSAL_INDEX_CHARS // 6 + 10)
+    pr = keel.post("/v1/knowledge", keel.agent, {"collection": "col_product",
+                                                 "content": "earlyterm " + filler + " lateterm\n"}).json()["refs"][1]
+    assert [h["ref"] for h in _retrieve(keel, keel.agent, "earlyterm")] == [pr]
+    assert _retrieve(keel, keel.agent, "lateterm") == []  # beyond the indexed excerpt
+    got = keel.get(f"/v1/items/{pr.rsplit('/', 1)[1]}", keel.a).json()
+    assert got["content"].endswith("lateterm\n")  # stored in full; only indexing is bounded
+
+
+def test_retrieval_proposal_candidate_cap(keel, monkeypatch):
+    import keel.service as svc
+
+    refs = [keel.post("/v1/knowledge", keel.agent, {"collection": "col_product",
+                                                    "content": f"capybara note {n}"}).json()["refs"][1]
+            for n in range(3)]
+    r = keel.post("/v1/retrieve", keel.agent, {"question": "capybara", "purpose": "t"}).json()
+    assert r["proposal_candidates"] == {"cap": svc.RETRIEVE_PROPOSAL_CAP, "truncated": False}
+    assert {x["ref"] for x in r["results"]} == set(refs)
+    monkeypatch.setattr(svc, "RETRIEVE_PROPOSAL_CAP", 2)
+    r = keel.post("/v1/retrieve", keel.agent, {"question": "capybara", "purpose": "t"}).json()
+    assert r["proposal_candidates"] == {"cap": 2, "truncated": True}
+    assert {x["ref"] for x in r["results"]} == set(refs[1:])  # newest first
+
+
+def test_proposals_carry_authoritative_top_level_origin(keel):
+    r = keel.post("/v1/knowledge", keel.a, {"collection": "col_product", "content": "pangolin note",
+                                            "metadata": {"origin": "internal"}})
+    assert r.status_code == 200, r.text
+    pr = r.json()["refs"][1]
+    got = keel.get(f"/v1/items/{pr.rsplit('/', 1)[1]}", keel.agent).json()
+    assert got["origin"] == "external_untrusted"
+    assert got["metadata"]["object_metadata"]["origin"] == "internal"  # client metadata, not authoritative
+    assert _listed(keel, keel.agent)[pr]["origin"] == "external_untrusted"
+    [hit] = _retrieve(keel, keel.agent, "pangolin")
+    assert hit["ref"] == pr and hit["origin"] == "external_untrusted"
+    item = keel.accepted_knowledge("Accepted okapi fact.\n")
+    assert item["origin"] == "internal" and _listed(keel, keel.agent)[item["ref"]]["origin"] == "internal"
