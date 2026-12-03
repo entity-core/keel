@@ -36,7 +36,7 @@ def test_proposed_knowledge_is_retrieved_and_listed_labelled_proposed(keel):
         [hit] = _retrieve(keel, token, "zebracorn")
         assert hit["ref"] == pr_ref and hit["kind"] == "proposal" and hit["status"] == "proposed"
         assert hit["proposal_kind"] == "knowledge_new" and hit["target_ref"] == ko_ref
-        assert hit["origin_class"] == "generated"
+        assert "origin_class" not in hit  # not asserted by the service (owner decision 2026-12-03)
         assert hit["provenance"]["submitted_by"][0]["agent_definition"] == "agt_research_a"
         assert hit["provenance"]["received_time"]
         listed = _listed(keel, token)
@@ -49,7 +49,7 @@ def test_proposed_knowledge_is_retrieved_and_listed_labelled_proposed(keel):
 
 def test_open_revision_never_replaces_accepted_content(keel):
     item = keel.accepted_knowledge("The mascot is a heron.\n")
-    assert item["status"] == "accepted" and item["origin_class"] == "authored"
+    assert item["status"] == "accepted" and "origin_class" not in item
     assert item["provenance"]["submitted_by"][0]["actor_id"] == "act_founder_a"
     assert item["provenance"]["accepted_by"] == "act_founder_b"
     r = keel.put(f"/v1/knowledge/{item['id']}", keel.agent,
@@ -101,7 +101,10 @@ def test_rejected_items_excluded_by_default_and_included_on_request(keel):
     for token in (keel.a, keel.agent):
         assert _retrieve(keel, token, "wombat") == []
         assert not {pr_ref, orig} & set(_listed(keel, token))
-        assert not _listed(keel, token, status="rejected")  # a status filter alone does not widen the default
+        # an explicit status=rejected filter is itself a request to look deeper (owner decision 2026-12-03)
+        by_status = _listed(keel, token, status="rejected")
+        assert set(by_status) == {pr_ref, orig} and {i["status"] for i in by_status.values()} == {"rejected"}
+        assert not {pr_ref, orig} & set(_listed(keel, token, status="proposed"))
         deep = {x["ref"]: x for x in _retrieve(keel, token, "wombat", include_rejected=True)}
         assert deep[pr_ref]["status"] == deep[orig]["status"] == "rejected"
         listed = _listed(keel, token, include_rejected="true")
@@ -122,14 +125,14 @@ def test_proposals_stay_within_existing_visibility(keel):
     assert "narwhal" not in str(_retrieve(keel, keel.agent, "narwhal"))
 
 
-def test_origin_class_and_provenance_of_originals(keel):
+def test_provenance_of_originals(keel):
     r = keel.post("/v1/ingest", keel.a, {"item": "founder upload okapi", "item_encoding": "utf8",
                                          "collection": "col_product", "source": {"source_type": "manual_upload"}})
     oid = r.json()["refs"][0]
     [hit] = _retrieve(keel, keel.agent, "okapi")
     assert hit["ref"] == oid and hit["kind"] == "original" and hit["status"] == "received"
     assert hit["origin"] == "external_untrusted"  # content-trust label for agents is unchanged
-    assert hit["origin_class"] is None  # not determinable from server-known data for a plain ingest
+    assert "origin_class" not in hit
     assert hit["provenance"]["submitted_by"][0]["actor_id"] == "act_founder_a"
     assert hit["provenance"]["source"] == {"source_type": "manual_upload"} and hit["provenance"]["received_time"]
     pkg = _package({"items/okapi-import.md": b"imported okapi notes\n"}, {"default": {"collection": "col_product"}},
@@ -137,9 +140,9 @@ def test_origin_class_and_provenance_of_originals(keel):
     rep = keel.post("/v1/intake-packages", keel.agent, {"package_base64": pkg}).json()["import_report"]
     imported = rep["imported"][0]["ref"]
     listed = _listed(keel, keel.a)
-    assert listed[imported]["origin_class"] == "imported" and listed[imported]["origin"] == "external_untrusted"
+    assert "origin_class" not in listed[imported] and listed[imported]["origin"] == "external_untrusted"
     assert listed[imported]["provenance"]["intake_package"] == "pkg-drive-2026-11"
-    assert listed[oid]["origin_class"] is None
+    assert "origin_class" not in listed[oid]
 
 
 # ----------------------------------------------------------------------------- security review S1, S2

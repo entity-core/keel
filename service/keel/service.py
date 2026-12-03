@@ -606,15 +606,14 @@ class Service:
         return "external_untrusted"
 
     def labels(self, m: SystemModel, item: dict) -> dict:
-        """Status, origin class and provenance as separate properties (spec §20.2, §20.6, §21.4 origin_class).
+        """Provenance, reported separately from status and acceptance (spec §20.2, §20.6).
 
-        `origin` remains the content-trust label for agents (Principle 28); `origin_class` is set only where the
-        service itself knows it, otherwise null.
+        `origin` remains the content-trust label for agents (Principle 28). The service does not assert a
+        spec §21.4 `origin_class`; that belongs to a later classification step.
         """
         meta = item["meta"]
         if item["kind"] == "original":
-            return {"origin_class": "imported" if meta.get("intake_package") else None,
-                    "provenance": {"submitted_by": meta.get("received_by"), "source": meta.get("source"),
+            return {"provenance": {"submitted_by": meta.get("received_by"), "source": meta.get("source"),
                                    "received_time": meta.get("received_time"),
                                    "intake_package": meta.get("intake_package")}}
         if item["kind"] == "knowledge":
@@ -622,15 +621,11 @@ class Service:
                 if meta.get("accepted_from") else None
             head = _proposal_header(raw) if raw is not None else None
             pr = head[0] if head else {}
-            author, created = pr.get("author"), pr.get("created")
-            prov = {"submitted_by": author, "source": None, "received_time": created,
+            prov = {"submitted_by": pr.get("author"), "source": None, "received_time": pr.get("created"),
                     "accepted_by": meta.get("accepted_by"), "accepted_from": meta.get("accepted_from")}
         else:
-            author = meta.get("author")
-            prov = {"submitted_by": author, "source": None, "received_time": meta.get("created")}
-        types = {a.get("principal_type") for a in author or []}
-        cls = "authored" if types == {"human"} else "generated" if types == {"agent_runtime"} else None
-        return {"origin_class": cls, "provenance": prov}
+            prov = {"submitted_by": meta.get("author"), "source": None, "received_time": meta.get("created")}
+        return {"provenance": prov}
 
     @coordinated
     def list_items(self, p: Principal, rid: str, collection: str | None, status: str | None,
@@ -640,7 +635,8 @@ class Service:
         grants = self.grants_for(m, p, "read")
         status = public_status(status)
         out, used = [], []
-        for item, g in self.context_items(m, p, grants, include_rejected)[0]:
+        # An explicit status=rejected filter is itself a request to look deeper (owner decision 2026-12-03).
+        for item, g in self.context_items(m, p, grants, include_rejected or status == "rejected")[0]:
             if collection and item["collection"] != collection:
                 continue
             if status and item["status"] != status:

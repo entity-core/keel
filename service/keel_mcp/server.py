@@ -100,9 +100,9 @@ def build_server(client: KeelClient) -> MCPServer:
     @mcp.tool()
     def keel_retrieve(question: str, purpose: str, grant_id: str | None = None,
                       max_sensitivity: str | None = None, limit: int = 10, include_rejected: bool = False) -> dict:
-        """Ranked items with ref, kind, status, excerpt, source_refs, sensitivity, origin, origin_class and
-        provenance; plus a context receipt id. Only status "accepted" is accepted knowledge; "proposed" items are
-        unaccepted contributions. Rejected items are left out unless include_rejected is true."""
+        """Ranked items with ref, kind, status, excerpt, source_refs, sensitivity, origin and provenance; plus a
+        context receipt id. Only status "accepted" is accepted knowledge; "proposed" items are unaccepted
+        contributions. Rejected items are left out unless include_rejected is true."""
         body = {"question": question, "purpose": purpose, "limit": limit}
         if include_rejected:
             body["include_rejected"] = True
@@ -121,7 +121,7 @@ def build_server(client: KeelClient) -> MCPServer:
     def keel_list_items(collection: str | None = None, status: str | None = None, cursor: str | None = None,
                         limit: int = 100, include_rejected: bool = False) -> dict:
         """List visible items (metadata only), each labelled with its status. Rejected items are left out unless
-        include_rejected is true."""
+        include_rejected is true or status is "rejected"."""
         params = {k: v for k, v in {"collection": collection, "status": status, "cursor": cursor,
                                     "limit": limit, "include_rejected": include_rejected or None}.items()
                   if v is not None}

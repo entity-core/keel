@@ -135,16 +135,17 @@ RA's guarantees, plus what is deferred. Section numbers refer to the RA.
     `max_sensitivity`. `purpose` is required. Originals are `origin: external_untrusted` for all client uploads, regardless of an asserted `source.trust`; knowledge is `internal`. Results name open revision proposals
     (`open_proposals`) for an object, so the accepted revision is labelled as having a pending change. The
     answer's `sensitivity` is the most restrictive of the results. Nothing about withheld items is returned.
-32a. **Labels, not gates** (spec §20.2, §20.6, §21.4; Principle 29). `retrieve` and `GET /v1/items` also offer
+32a. **Labels, not gates** (spec §20.2, §20.6; Principle 29). `retrieve` and `GET /v1/items` also offer
     undecided knowledge proposals (`knowledge_new`, `knowledge_revision`; status `proposed`, `deferred` or
     `conflicted`) within the same read grants, as `kind: proposal` with `proposal_kind` and `target_ref`. An
     open revision never replaces the accepted revision; the accepted object stays `accepted`. Every result
-    carries `origin_class` and `provenance` (`submitted_by`, `source`, `received_time`; for knowledge also
-    `accepted_by`, `accepted_from`). `origin_class` is set only from service-known data: `imported` for
-    intake-package originals, `authored` for knowledge written by a human, `generated` for knowledge written by
-    an agent runtime, otherwise `null`. `origin` (content trust) is unchanged. Rejected originals and
-    proposals are excluded unless `include_rejected` is true (retrieve body boolean, list query parameter); a
-    `status=rejected` filter alone does not include them. Exports and grounding checks are unchanged.
+    carries `provenance` (`submitted_by`, `source`, `received_time`; for originals also `intake_package`; for
+    knowledge also `accepted_by`, `accepted_from`). The service does not assert a spec §21.4 `origin_class`
+    (the spec defines no derivation, and the owner rule is no invented semantics); it belongs to a future
+    classification step. `origin` (content trust) is unchanged. Rejected originals and proposals are excluded
+    unless `include_rejected` is true (retrieve body boolean, list query parameter) or the list request filters
+    explicitly with `status=rejected` (owner decision 2026-12-03; retrieve has no status filter). Exports and
+    grounding checks are unchanged.
     Proposals carry top-level `origin: external_untrusted` on list, get and retrieve; only that top-level
     field is authoritative, and an `origin` in client metadata (`metadata.object_metadata`) is data. Their
     `source_refs` is `[]`. For knowledge, `provenance.received_time` is the accepted proposal's `created`.
