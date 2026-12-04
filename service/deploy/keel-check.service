@@ -9,6 +9,9 @@ User=keel
 Group=keel
 EnvironmentFile=/etc/keel/keel.env
 Environment=HOME=/var/lib/keel
+# Phase A (design §11.2): reconciliation and the automation summary run before anchoring; the automation
+# step of `check all` then verifies the same date (repeat-safe no-op).
+ExecStart=/opt/keel/service/.venv/bin/keel check automation
 ExecStart=/opt/keel/service/.venv/bin/keel admin anchor-chains
 ExecStart=/opt/keel/service/.venv/bin/keel check all
 UMask=0077

@@ -15,7 +15,7 @@ from typing import Any
 
 from .exports import build_export, compare, reconstruct
 from .service import Service
-from .util import KeelError, canonical_json, sha256_hex
+from .util import KeelError, canonical_json, ref, sha256_hex
 
 
 def consistent_check(fn):
@@ -39,6 +39,20 @@ def grounding_answers(service: Service, limit: int = 10) -> dict[str, list[str]]
     return out
 
 
+def grounding_routes(service: Service, refs: list[str]) -> list[dict]:
+    """Detail `{ref, route}` for returned refs (design §8.3); pass/fail is unchanged."""
+    m = service.model()
+    out = []
+    for r in refs:
+        try:
+            item = service.resolve(m, r)
+            entry = service.acceptance_entry(item) if item["kind"] in ("original", "knowledge") else None
+        except KeelError:
+            entry = None
+        out.append({"ref": r, "route": ((entry or {}).get("acceptance") or {}).get("route")})
+    return out
+
+
 @consistent_check
 def check_grounding(service: Service, record: bool = True) -> dict:
     m = service.model()
@@ -48,7 +62,8 @@ def check_grounding(service: Service, record: bool = True) -> dict:
         expected = list(q.get("expected_refs", []))
         got = answers.get(q["id"], [])
         passed = bool(expected) and all(e in got for e in expected)
-        results.append({"id": q["id"], "passed": passed, "expected_refs": expected, "returned_refs": got})
+        results.append({"id": q["id"], "passed": passed, "expected_refs": expected, "returned_refs": got,
+                        "returned": grounding_routes(service, got)})
     # No questions yet (expected refs exist only after content is loaded): "not configured", reported as
     # unknown health; first use is allowed until questions are configured.
     ok = all(r["passed"] for r in results) if results else None
@@ -72,6 +87,11 @@ def check_storage(service: Service, record: bool = True, require_completed=True)
                 "originals": st.scrub_originals(),
                 "foreign_commits": st.foreign_commits() if st.repo_exists() else [],
                 "proposals": service.damaged_proposals(service.model()) if st.repo_exists() else []}
+    warnings = {}
+    if st.repo_exists() and not problems["events"]:
+        sa, labels, fire, overdue = phase_a_integrity(service)
+        problems.update(standing_authority=sa, acceptance_labels=labels, fire_log=fire)
+        warnings["standing_authority_overdue"] = overdue
     ok = not any(problems.values())
     if record:
         service.set_health("audit", ok, {k: len(v) for k, v in problems.items()})
@@ -81,8 +101,80 @@ def check_storage(service: Service, record: bool = True, require_completed=True)
                 service.incident("storage_integrity_failed", None, None, **{k: v[:20] for k, v in problems.items()})
             except KeelError:
                 pass
-    return {"check": "storage", "passed": ok, "problems": problems,
+    return {"check": "storage", "passed": ok, "problems": problems, "warnings": warnings,
             "signing": "enabled" if st.signer.enabled else "disabled_unsigned"}
+
+
+def phase_a_integrity(service: Service) -> tuple[list[str], list[str], list[str], list[str]]:
+    """Design §12.1: standing-authority records, acceptance labels and the fire log."""
+    from datetime import datetime, timezone
+
+    from .policy import dependencies, digest, parse_utc, record_sha256, terms_of, terms_sha256
+    m = service.model()
+    idx = service.idx()
+    sa, labels, fire, overdue = [], [], [], []
+    now = datetime.now(timezone.utc)
+    for did, rec in sorted(m.delegations.items()):
+        s = rec["server"]
+        if terms_sha256(terms_of(rec)) != s["terms_sha256"]:
+            sa.append(f"{did}: terms_sha256 does not recompute")
+        if record_sha256(did, s["terms_sha256"]) != s["record_sha256"]:
+            sa.append(f"{did}: record_sha256 does not recompute")
+        if digest(s["dependencies"]) != s["dependencies_sha256"] or \
+                s["dependencies"].get("eligible_confirmers") != sorted(s["eligible_confirmers"]):
+            sa.append(f"{did}: dependencies do not recompute over the eligible-confirmer snapshot")
+        auth = idx.authority.get(did, {"confirmations": [], "lifecycle": []})
+        events = {c["event_id"] for c in auth["confirmations"] if c["record_sha256"] == s["record_sha256"]}
+        cached = {c["event_id"] for c in s["confirmations"]}
+        if events != cached:
+            sa.append(f"{did}: cached confirmations do not match authenticated events")
+        for c in auth["confirmations"]:
+            if c["record_sha256"] == s["record_sha256"] and c["actor_id"] not in s["eligible_confirmers"]:
+                sa.append(f"{did}: confirmer outside the eligible-confirmer snapshot")
+        pending = s.get("pending_renewal")
+        if pending:
+            cand = pending["candidate"]
+            if terms_sha256(terms_of(cand)) != pending["terms_sha256"] or \
+                    record_sha256(did, pending["terms_sha256"]) != pending["record_sha256"]:
+                sa.append(f"{did}: pending renewal digests do not recompute")
+        last = next((x for x in reversed(auth["lifecycle"]) if x.get("state")), None)
+        if last is None or last["state"] != s["state"]:
+            sa.append(f"{did}: state does not match the latest lifecycle event")
+        counted = service.counted_confirmations(m, rec)
+        if s["state"] == "active" and len(counted) < (2 if s["impact"] == "high" else 1):
+            sa.append(f"{did}: active without its counted confirmations")
+        if s["state"] in ("active", "awaiting_second") and now >= parse_utc(s["effective_expires_at"]):
+            overdue.append(did)
+    for kid, (meta, body) in sorted(m.knowledge_objects().items()):
+        item = service.resolve(m, ref("knowledge", kid))
+        entry = service.acceptance_entry(item)
+        if "acceptance" not in meta and "trust" not in meta:
+            if not entry or (entry.get("acceptance") or {}).get("route") != "human":
+                labels.append(f"{kid}: legacy object does not derive route human")
+            continue
+        derived = (entry or {}).get("acceptance")
+        if meta.get("acceptance") != derived:
+            labels.append(f"{kid}: acceptance label differs from the derived label")
+        if (meta.get("trust") or {}).get("origin") != service.trust_origin(item):
+            labels.append(f"{kid}: trust label differs from the derived trust")
+    applied = {}
+    for f in idx.fire.values():
+        applied.setdefault(f["disposition_event_id"], []).append(f)
+    for eid, key in idx.automated_dispositions.items():
+        if len(applied.get(eid, [])) != 1:
+            fire.append(f"{eid}: delegated disposition without exactly one delegation_applied")
+    for eid in applied:
+        if eid not in idx.automated_dispositions:
+            fire.append(f"{eid}: delegation_applied without a delegated disposition")
+    if idx.fire_duplicates:
+        fire.append("fire keys are not unique")
+    for ev in service.store.events._verified_records:
+        if ev["event_type"] == "state_reverted":
+            removed = (ev.get("removed") or {}).get("event_id")
+            meta_ev = idx.event_meta.get(removed)
+            if meta_ev is None or meta_ev.get("route") not in ("delegation",):
+                fire.append(f"{ev['event_id']}: reversal does not remove an automation acceptance")
+    return sa, labels, fire, overdue
 
 
 @consistent_check

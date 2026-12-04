@@ -30,7 +30,10 @@ def _tools(server) -> list[str]:
 def test_only_non_governance_tools(tmp_path):
     server = build_server(KeelClient("http://127.0.0.1:9", str(tmp_path / "token"), development=True))
     assert _tools(server) == sorted(TOOLS)
+    # Phase A (design C26): keel_accept_within_delegation is delegated acceptance, not governance.
     for name in _tools(server):
+        if name == "keel_accept_within_delegation":
+            continue
         assert not any(word in name for word in ("accept", "grant", "credential", "export"))
 
 

@@ -124,9 +124,12 @@ def cmd_check(args) -> int:
 
     service = _service(args)
     results = []
-    which = ["grounding", "storage", "export"] if args.which == "all" else [args.which]
+    which = ["automation", "grounding", "storage", "export"] if args.which == "all" else [args.which]
     for w in which:
-        if w == "grounding":
+        if w == "automation":
+            from .automation import check_automation
+            results.append(check_automation(service, getattr(args, "date", None)))
+        elif w == "grounding":
             results.append(checks.check_grounding(service))
         elif w == "storage":
             results.append(checks.check_storage(service))
@@ -173,7 +176,8 @@ def main(argv: list[str] | None = None) -> int:
     a.set_defaults(fn=cmd_anchor)
 
     c = sub.add_parser("check", help="integrity checks (RA §6)")
-    c.add_argument("which", choices=["grounding", "storage", "export", "receipts", "all"])
+    c.add_argument("which", choices=["automation", "grounding", "storage", "export", "receipts", "all"])
+    c.add_argument("--date", help="automation: report date YYYY-MM-DD (window is the previous UTC day)")
     c.add_argument("--scope", help="comma-separated collections for a scoped export check")
     c.add_argument("--url")
     c.add_argument("--token-file")

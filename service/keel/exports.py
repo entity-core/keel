@@ -28,6 +28,10 @@ REBUILD = """# Rebuilding from this export (bundle format v1)
 4. Re-issue all credentials (old tokens never carry over), then run `keel check all`.
    A scoped bundle includes interpretation identities, but no grants or decision rights. Provision new
    governance/access explicitly before operating the reconstructed scope as a new service.
+5. `provenance/standing-authority/` (scoped bundles) holds provenance-only projections of the scoped
+   delegations that produced in-scope dispositions. It lies outside `repo/`, is never loaded as a System
+   definition and confers no authority. A full bundle carries `system/delegations/` in `repo.bundle`; use
+   still requires re-issued credentials (step 4).
 
 `keel check export` automates steps 1–3 into a temporary directory and compares ids, counts, checksums
 and the server-side grounding answers.
@@ -174,7 +178,11 @@ def build_export(service: Service, out: Path, scope: list[str] | None, include_a
             events.append(ev)
         elif ev.get("collection") in scope and _allowed_refs(ev, allowed):
             projected = {k: ev[k] for k in ("event_id", "event_type", "event_time", "recorded_time", "collection",
-                         "sensitivity", "target_ref", "target_revision", "proposal_ref", "related_objects", "actors") if k in ev}
+                         "sensitivity", "target_ref", "target_revision", "proposal_ref", "related_objects", "actors",
+                         # Phase A labels and reversal evidence (design §12.2); `downstream` is dropped.
+                         "acceptance", "automation", "removed", "restored", "override_keys", "target_event_ids",
+                         "reversion_scope", "replacement_event_id", "sensitivity_lowered", "outcome",
+                         "disposition_kind", "content_sha256") if k in ev}
             # Do not include records for invisible originals/proposals or higher sensitivity observations.
             grants = service.grants_for(m, principal, "read") if principal else None
             if principal and not service.covering_grant(m, grants, ev.get("collection"), ev.get("sensitivity")):
@@ -183,6 +191,11 @@ def build_export(service: Service, out: Path, scope: list[str] | None, include_a
                                        "transformation": "scope_minimal_event_v1"}
             events.append(projected)
     event_count = _write_ledger(service, out / "events", events, "recorded_time")
+    standing = 0
+    if scope is None:
+        standing = len(m.delegations)
+    else:
+        standing = _standing_authority_provenance(service, m, out, events, scope)
     audit = []
     if include_audit:
         retention = safe_yaml(m.files.get("system/retention.yaml", b"{}"))
@@ -235,7 +248,7 @@ def build_export(service: Service, out: Path, scope: list[str] | None, include_a
                 "producing_request": producing, "ledger_format": "authenticated_projection_chain_v1",
                 "counts": {"knowledge_objects": len(knowledge_ids), "originals": len(original_ids),
                            "events": event_count, "audit_records": audit_count, "import_reports": reports,
-                           "pending_items": len(pending_items)},
+                           "pending_items": len(pending_items), "standing_authority_records": standing},
                 "ids": {"knowledge_objects": knowledge_ids, "originals": original_ids, "proposals": sorted(proposals),
                         "pending_items": sorted(pending_items)},
                 "checksums": checksums}
@@ -243,6 +256,33 @@ def build_export(service: Service, out: Path, scope: list[str] | None, include_a
     (out / "manifest.yaml").write_bytes(manifest_bytes)
     (out / "manifest.auth.json").write_bytes(canonical_json(store.events.authenticate_bytes(manifest_bytes)))
     return manifest
+
+
+def _standing_authority_provenance(service, m, out, events, scope) -> int:
+    """Provenance-only projections outside `repo/` for delegations behind in-scope dispositions (§12.2)."""
+    refs = sorted({(ev.get("automation") or {}).get("record_ref") for ev in events
+                   if (ev.get("automation") or {}).get("record_ref")})
+    idx = service.idx()
+    n = 0
+    for dref in refs:
+        did = dref.rsplit("/", 1)[1]
+        rec = m.delegations.get(did)
+        if rec is None:
+            continue
+        s, sc = rec["server"], rec["definition"]["scope"]
+        cols = list(m.collections) if sc["collections"] == ["*"] else sc["collections"]
+        doc = {"id": did, "form": rec["form"], "generation": s["generation"], "record_sha256": s["record_sha256"],
+               "impact": s["impact"],
+               "scope": {"collections": [c for c in cols if c in scope],
+                         "other_collections": len([c for c in cols if c not in scope]),
+                         "item_kinds": sc["item_kinds"], "max_sensitivity": sc["max_sensitivity"]},
+               "counted_confirmers": service.counted_confirmations(m, rec),
+               "state_history": [{"type": x["type"], "state": x["state"], "at": x["at"]}
+                                 for x in idx.authority.get(did, {}).get("lifecycle", [])],
+               "confers_authority": False}
+        _write(out / "provenance/standing-authority" / f"{did}.yaml", yaml.safe_dump(doc, sort_keys=False).encode())
+        n += 1
+    return n
 
 
 def _write_ledger(service, directory, records, time_field):
@@ -299,7 +339,8 @@ def export(service: Service, p: Principal, body: dict, rid: str, idem: str) -> d
         for name in ("manifest.yaml", "manifest.auth.json"):
             items.append({"ref": ref("derived", ex) + "/" + name, "sha256": sha256_hex((out / name).read_bytes())})
         crid = service.context_receipt(p, rid, purpose, items, [g.id for g in grants],
-                                      ["authorized_scope", "authenticated_projection_chain_v1", "audit_retention"], "exports")
+                                      ["authorized_scope", "authenticated_projection_chain_v1", "audit_retention",
+                                       "acceptance_provenance_v1"], "exports")
         xref = ref("derived", ex)
         ev, line = service.emit("export_produced", p, rid, idem=idem, related=[xref], target_ref=xref,
                                context_receipt_id=crid, scope=manifest["scope"], counts=manifest["counts"],
@@ -399,6 +440,29 @@ def compare(source: Service, clean: Service, manifest: dict) -> list[str]:
         target = ref("originals", oid)
         if source.status_index().get(target, "received") != clean.status_index().get(target, "received"):
             problems.append("original status differs")
+    # Phase A (design §12.2): acceptance and trust labels of in-scope items, and full-restore records.
+    src_m = source.model()
+    for kid in manifest["ids"]["knowledge_objects"]:
+        target = ref("knowledge", kid)
+        try:
+            a, b = source.resolve(src_m, target), clean.resolve(m, target)
+        except KeelError:
+            problems.append(f"knowledge object {kid} not resolvable")
+            continue
+        if source.labels(src_m, a)["acceptance"] != clean.labels(m, b)["acceptance"] or \
+                source.trust_origin(a) != clean.trust_origin(b):
+            problems.append(f"acceptance or trust label differs: {kid}")
+    for oid in manifest["ids"]["originals"]:
+        target = ref("originals", oid)
+        a, b = source.acceptance_entry(source.resolve(src_m, target)), clean.acceptance_entry(clean.resolve(m, target))
+        if (a or {}).get("acceptance") != (b or {}).get("acceptance"):
+            problems.append(f"acceptance label differs: {oid}")
+    if manifest.get("scope") == "full":
+        for did, rec in src_m.delegations.items():
+            other = m.delegations.get(did)
+            if other is None or any(rec["server"][k] != other["server"][k]
+                                    for k in ("record_sha256", "generation", "state")):
+                problems.append(f"delegation record differs: {did}")
     problems += clean.store.events.verify_authenticated() + clean.store.audit.verify_authenticated()
     n_events = len(list(clean.store.events.records()))
     if n_events != manifest["counts"]["events"]:
