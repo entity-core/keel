@@ -43,7 +43,10 @@ RESERVED_LABEL_KEYS = frozenset({
     "acceptance", "accepted_via", "accepted_by", "accepted_event", "accepted_from", "self_accepted",
     "review_relation", "second_review", "confirmations", "delegated_by", "automation", "fallback", "reversal",
     "reversed_by", "object_revision", "base_object_revision", "trust", "impact", "record_sha256", "terms_sha256",
-    "candidate_sha256", "expected_record_sha256", "eligible_confirmers"})
+    "candidate_sha256", "expected_record_sha256", "eligible_confirmers",
+    # Server-controlled keys of §3 that are also request tokens or server labels (Codex audit point 2): the
+    # approval generation, the dependency digest and the body-only base marker are never client metadata.
+    "generation", "dependencies_sha256", "base_binding"})
 # Everything of the record format (§3.2) outside `definition`.
 DELEGATION_SERVER_KEYS = frozenset({
     "id", "form", "record_version", "confidence", "match", "fallback", "server", "generation", "created_at",
@@ -94,6 +97,25 @@ def refuse_reserved_top_level(fields: dict | None, tokens: set[str] = frozenset(
     for k in (fields or {}):
         if k in RESERVED_LABEL_KEYS and k not in tokens:
             raise KeelError(422, "server_controlled_field", f"{k}_is_server_controlled")
+
+
+def refuse_reserved_client_fields(body: dict, tokens: set[str] = frozenset()) -> None:
+    """Every write that carries client metadata or content (§3.3, B4, V2): reserved keys are refused at the top
+    level of the request body (except a designated request token), of JSON `metadata` and of YAML frontmatter
+    inside string `content`. Unconditional: the value is never compared with the current one."""
+    from .util import split_frontmatter
+    refuse_reserved_top_level(body, tokens)
+    meta = body.get("metadata")
+    if isinstance(meta, dict):
+        refuse_reserved_top_level(meta)
+    content = body.get("content")
+    if isinstance(content, str):
+        try:
+            fm, _ = split_frontmatter(content)
+        except KeelError:
+            return          # unparseable frontmatter is refused by the endpoint's own content rules
+        if isinstance(fm, dict):
+            refuse_reserved_top_level(fm)
 
 
 def validate_request(body, endpoint=None):

@@ -17,10 +17,12 @@ from typing import Any, Callable
 
 import yaml
 
-from .validation import RESERVED_LABEL_KEYS, refuse_reserved_top_level, validate_request
+from .validation import (RESERVED_LABEL_KEYS, refuse_reserved_client_fields, refuse_reserved_top_level,
+                         validate_request)
 from .config import Settings
 from .delegations import Authorization, DelegationsMixin
-from .policy import impact_lowering, ko_object_revision, proposal_object_revision
+from .policy import (agent_authority_changes, delegation_scopes, impact_lowering, ko_object_revision,
+                     proposal_object_revision)
 from .model import (DECISION_RIGHT_KINDS, GRANT_OPERATIONS, SYSTEM_DIRS, TEXT_FILES, Grant, SystemModel,
                     grant_from_dict, system_path)
 from .search import bm25, excerpt
@@ -807,7 +809,7 @@ class Service(DelegationsMixin):
         return meta, text
 
     def knowledge_create(self, p: Principal, body: dict, rid: str, idem: str) -> dict:
-        refuse_reserved_top_level(body)
+        refuse_reserved_client_fields(body)
         m = self.model()
         self._reject_server_fields(body)
         meta, text = self._split_content(body, None)
@@ -827,7 +829,7 @@ class Service(DelegationsMixin):
                                               collection, sensitivity, None, meta, text, PROPOSED)
 
     def knowledge_update(self, p: Principal, ko_id: str, body: dict, rid: str, idem: str) -> dict:
-        refuse_reserved_top_level(body, {"base_object_revision"})      # request token, top level only (V2)
+        refuse_reserved_client_fields(body, {"base_object_revision"})  # request token, top level only (V2)
         m = self.model()
         item, _ = self.get_visible(m, p, f"keel://knowledge/{ko_id}")
         if item["kind"] != "knowledge":
@@ -891,7 +893,8 @@ class Service(DelegationsMixin):
 
     # ================================================================== propose
     def propose(self, p: Principal, body: dict, rid: str, idem: str) -> dict:
-        refuse_reserved_top_level(body)
+        # Body, JSON metadata and content frontmatter, unconditionally (design §3.3; Codex audit point 2).
+        refuse_reserved_client_fields(body)
         m = self.model()
         target, decision = body.get("target_ref"), body.get("decision")
         if bool(target) == bool(decision):
@@ -1187,9 +1190,13 @@ class Service(DelegationsMixin):
             except Exception as exc:
                 raise KeelError(422, "refused_by_policy", "system_definition_invalid") from exc
             if sys_id in ("classification", "collections") or kind == "agent":
-                # Impact-lowering policy changes need two distinct current founders (design §5.3, N1, D11).
+                # Impact-lowering policy changes need two distinct current founders (design §5.3, N1, D11):
+                # (collection, level) pairs, ["*"], every existing delegation scope, and agent attributes
+                # (newly eligible delegate, owner or affiliation). No single-member exemption.
                 proposer = meta.get("author_subject")
-                if impact_lowering(m, trial_model) and not (
+                lowering = impact_lowering(m, trial_model, delegation_scopes(m)) or (
+                    kind == "agent" and bool(agent_authority_changes(m, trial_model)))
+                if lowering and not (
                         proposer != p.actor_id and all(m.is_human(a) and a in m.governance_layer
                                                        for a in (proposer, p.actor_id))):
                     raise KeelError(422, "refused_by_policy", "impact_downgrade_requires_two_founders")

@@ -6,6 +6,7 @@ budgets. Mixed into `Service`; the daily automation check lives in `automation.p
 """
 from __future__ import annotations
 
+import bisect
 import copy
 import time
 from collections import deque
@@ -77,7 +78,8 @@ class DelegationsMixin:
             if self._indexes is None:
                 self._indexes = Indexes()
             if self._indexes.refresh(self.store):
-                for name, data in self._indexes.files().items():
+                # Only the index files whose records changed are rewritten (F3).
+                for name, data in self._indexes.dirty_files().items():
                     path = self.store.derived / name
                     self.store.journal_path(path)
                     path.write_bytes(data)
@@ -90,19 +92,48 @@ class DelegationsMixin:
         self._reference_cache = None
 
     def reference_index(self, m: SystemModel) -> dict[str, list[str]]:
+        """`ref -> referencing ko ids` (§9.5), maintained incrementally (F3): after the first build only the
+        knowledge files changed between the cached head and the trusted head are re-parsed."""
         head = self.store.trusted_head()
-        if self._reference_cache and self._reference_cache[0] == head:
-            return self._reference_cache[1]
-        out: dict[str, list[str]] = {}
-        for kid, (meta, _) in sorted(m.knowledge_objects().items()):
-            for r in list(meta.get("related_sources") or []) + ([meta["accepted_from"]] if meta.get("accepted_from") else []):
-                if isinstance(r, str):
-                    out.setdefault(r, []).append(kid)
-        with self.store.write_lock():
-            path = self.store.derived / "reference-index.json"
-            self.store.journal_path(path)
-            path.write_bytes(canonical_json(out))
-        self._reference_cache = (head, out)
+        cache = self._reference_cache
+        if cache and cache[0] == head:
+            return cache[1]
+        changed = None
+        if cache and cache[0] and head:
+            try:
+                changed = [p for p in self.store.git("diff", "--name-only", cache[0], head, "--", "knowledge/")
+                           .splitlines() if p.endswith(".md")]
+            except RuntimeError:
+                changed = None          # cached head unknown (e.g. after recovery): rebuild once
+        if changed is None:
+            by_kid: dict[str, list[str]] = {}
+            out: dict[str, list[str]] = {}
+            paths = sorted(p for p in m.files if p.startswith("knowledge/") and p.endswith(".md"))
+        else:
+            by_kid, out, paths = cache[2], cache[1], changed       # updated in place: O(changed objects)
+        for path in paths:
+            kid = path.removeprefix("knowledge/").removesuffix(".md")
+            for r in by_kid.pop(kid, []):          # drop the object's previous references
+                out[r].remove(kid)
+                if not out[r]:
+                    del out[r]
+            data = m.files.get(path)
+            if data is None:
+                continue
+            meta, _ = split_frontmatter(data.decode())
+            refs = list(dict.fromkeys(r for r in list(meta.get("related_sources") or []) +
+                                      ([meta["accepted_from"]] if meta.get("accepted_from") else [])
+                                      if isinstance(r, str)))
+            if refs:
+                by_kid[kid] = refs
+                for r in refs:
+                    bisect.insort(out.setdefault(r, []), kid)
+        if not cache or paths:
+            with self.store.write_lock():
+                path = self.store.derived / "reference-index.json"
+                self.store.journal_path(path)
+                path.write_bytes(canonical_json(out))
+        self._reference_cache = (head, out, by_kid)
         return out
 
     # ================================================================== labels and trust (§8)
@@ -409,6 +440,18 @@ class DelegationsMixin:
         view["notice"] = "two_person_review_recommended" if len(counted) < 2 else None
         return view
 
+    def delegation_agent_view(self, m: SystemModel, rec: dict) -> dict:
+        """C-D4: what an agent runtime sees of a record naming its own definition (§4.3 "Read records").
+
+        Only the definition, its state, expiry and effective_until, and the record's own generation. The
+        `dependencies` block (founders' grants and decision rights, every collection id), confirmations and
+        eligible confirmers stay with the founders' full view."""
+        s = rec["server"]
+        return {"id": rec["id"], "ref": delegation_ref(rec["id"]), "form": rec["form"],
+                "definition": copy.deepcopy(rec["definition"]), "generation": s["generation"],
+                "state": s["state"], "effective_state": self.effective_state(m, rec),
+                "effective_expires_at": s["effective_expires_at"], "effective_until": self.effective_until(m, rec)}
+
     # ================================================================== lifecycle endpoints (§6)
     def delegation_preview(self, p, body: dict, rid: str) -> dict:
         from .validation import validate_request
@@ -521,7 +564,7 @@ class DelegationsMixin:
         conf = {"actor_id": p.actor_id, "record_sha256": rsha, "generation": gen, "event_id": ev_id, "at": now,
                 "independent_of_delegate": owner != p.actor_id}
         actor = {"principal_type": "human", "actor_id": p.actor_id}
-        required = 2 if impact == "high" else 1
+        required = self._required_confirmations(impact, pending if target == "pending" else None)
         if target == "current":
             s["confirmations"].append(conf)
             if owner == p.actor_id:
@@ -566,7 +609,25 @@ class DelegationsMixin:
         d = copy.deepcopy(rec["definition"])
         d["expires_at"] = expires_at
         d = self._definition(m, d, draft=False)
-        return self._candidate(m, p.actor_id, d, now, rec["server"]["generation"] + 1)
+        cand, tsha = self._candidate(m, p.actor_id, d, now, rec["server"]["generation"] + 1)
+        if self._impact_decreased(rec, cand):
+            # second_review is not part of the reviewed terms, so the candidate digest is unchanged.
+            cand["server"]["second_review"] = "required"
+        return cand, tsha
+
+    @staticmethod
+    def _impact_decreased(rec: dict, cand: dict) -> bool:
+        """F2 / §5.3: the record's last confirmed generation was high impact and the renewal would be normal.
+
+        Such a renewal or reactivation needs two distinct founders, like any impact downgrade (no single-member
+        exemption): one founder renewing alone must not turn a two-founder record into a one-founder one."""
+        return rec["server"]["impact"] == "high" and cand["server"]["impact"] == "normal"
+
+    @staticmethod
+    def _required_confirmations(impact: str, pending: dict | None = None) -> int:
+        if pending and pending.get("required_confirmations"):
+            return int(pending["required_confirmations"])
+        return 2 if impact == "high" else 1
 
     def _renewable(self, m, rec) -> str:
         if rec["server"]["state"] == "ended":
@@ -614,7 +675,11 @@ class DelegationsMixin:
                 "event_id": ev_id, "at": at, "independent_of_delegate": owner != p.actor_id}
         pending = {"candidate": cand, "generation": cand["server"]["generation"], "terms_sha256": tsha,
                    "record_sha256": rsha, "confirmations": [conf]}
-        if cand["server"]["impact"] == "normal":
+        if self._impact_decreased(rec, cand):
+            pending["required_confirmations"] = 2                 # impact downgrade: two founders (§5.3, F2)
+            pending["reason"] = "impact_decreased"
+            rec["server"]["pending_renewal"] = pending
+        elif cand["server"]["impact"] == "normal":
             self._swap_in(rec, pending, at, actor)
             rec["server"]["second_review"] = "recommended"
         else:
@@ -667,7 +732,8 @@ class DelegationsMixin:
         else:
             recs = [r for r in m.delegations.values() if r["definition"]["delegate"] == p.agent_definition
                     and self.effective_state(m, r) == "active"]
-        return {"delegations": [self.delegation_view(m, r) for r in sorted(recs, key=lambda r: r["id"])],
+        view = self.delegation_view if p.principal_type == "human" else self.delegation_agent_view
+        return {"delegations": [view(m, r) for r in sorted(recs, key=lambda r: r["id"])],
                 "request_id": rid}
 
     def delegation_get(self, p, did: str, rid: str) -> dict:
@@ -680,6 +746,8 @@ class DelegationsMixin:
                 raise KeelError(404, "not_found")
         elif rec["definition"]["delegate"] != p.agent_definition or self.effective_state(m, rec) != "active":
             raise KeelError(404, "not_found")
+        else:
+            return dict(self.delegation_agent_view(m, rec), request_id=rid)
         return dict(self.delegation_view(m, rec), request_id=rid)
 
     # ================================================================== reconciliation (§5.4)
@@ -991,17 +1059,8 @@ class DelegationsMixin:
             q.append(now)
 
     def _effect_counts(self, rec: dict, agent: str) -> tuple[int, int]:
-        cutoff = (datetime.now(timezone.utc) - timedelta(seconds=3600))
-        r, a = 0, 0
-        dref = delegation_ref(rec["id"])
-        for f in self.idx().fire.values():
-            if f.get("outcome") != "accepted" or not f.get("time") or parse_utc(f["time"]) < cutoff:
-                continue
-            if f.get("record_ref") == dref:
-                r += 1
-            if f.get("agent") == agent:
-                a += 1
-        return r, a
+        """Trailing-hour accepted fires per record and per agent, from the bounded window (§7.7, F3)."""
+        return self.idx().effect_counts(delegation_ref(rec["id"]), agent)
 
     def _admit_effect(self, p, rec: dict) -> dict | None:
         r, a = self._effect_counts(rec, p.agent_definition)
@@ -1055,6 +1114,14 @@ class DelegationsMixin:
                 return False, "same_recorded_owner"
         return False, "distinct_recorded_owners"
 
+    @staticmethod
+    def authenticated_submitter(ids: dict) -> dict | None:
+        """C-D5: the one submitter named by both `acceptance.submitted_by` (§8.1) and `automation.submitter`
+        (§9.2). §7.1: for item_acceptance the submitter is the underlying original's `received_by`; the proposal
+        author is the submission's author. Every other kind has a single authenticated submitter."""
+        subs = ids["submitters"]
+        return subs[-1] if ids["kind"] == "item_acceptance" else subs[0]
+
     def build_acceptance(self, m: SystemModel, authz: Authorization, ids: dict, outcome: str, ev_id: str) -> dict:
         rec = authz.record
         self_acc, relation = self.review_relation(m, authz, ids["submitters"])
@@ -1065,7 +1132,7 @@ class DelegationsMixin:
                    "delegated_by": self._generation_creator(rec), "scope_ref": rec["definition"].get("scope_ref")}
         return {"status": outcome, "route": authz.route, "event_id": ev_id, "version": dict(ids["version"]),
                 "accepted_by": authz.executor, "accepted_via": via,
-                "submitted_by": ids["submitters"][-1] if ids["kind"] == "item_acceptance" else ids["submitters"][0],
+                "submitted_by": self.authenticated_submitter(ids),
                 "self_accepted": self_acc, "review_relation": relation,
                 "second_review": rec["server"]["second_review"] if rec else "n/a",
                 "history": self.idx().history(ids["canonical"]) if ids.get("canonical") else []}
@@ -1086,7 +1153,7 @@ class DelegationsMixin:
         received = idx.received.get(ids["submission"]["ref"])
         return {"form": "delegation", "record_ref": delegation_ref(rec["id"]), "generation": rec["server"]["generation"],
                 "record_sha256": rec["server"]["record_sha256"], "record_commit": commit, "confirmations": confs,
-                "submitter": ids["submitters"][0], "executor": authz.executor,
+                "submitter": self.authenticated_submitter(ids), "executor": authz.executor,
                 "effective_scope": {"collection": authz.evidence["collection"], "kind": ids["kind"],
                                     "sensitivity": authz.evidence["eff"], "impact": authz.evidence["impact"]},
                 "before": before, "after": {"status": outcome, **ids["version"]},

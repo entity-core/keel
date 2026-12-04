@@ -71,13 +71,19 @@ def impact_of(m: SystemModel, collections: list[str], sensitivity: str | None) -
     return ("high" if reasons else "normal"), sorted(set(reasons))
 
 
-def impact_lowering(m_old: SystemModel, m_new: SystemModel) -> bool:
+def impact_lowering(m_old: SystemModel, m_new: SystemModel, scopes: list[tuple[list[str], str]] = ()) -> bool:
     """§5.3: some (collection, level) pair, or the pseudo-scope ["*"], is high under m_old and normal under m_new.
 
-    Collections and levels removed in the change count as lowering.
+    Collections and levels removed in the change count as lowering. `scopes` are the (collections, max_sensitivity)
+    scopes of existing delegation records (and pending renewals): a change that lowers the impact of any of them is
+    lowering too, which catches collection-set changes such as adding a collection to the entity so that an
+    explicit scope stops covering "all collections" (Codex audit point 3, second scenario).
     """
     if set(m_old.collections) - set(m_new.collections) or set(m_old.sensitivity_levels) - set(m_new.sensitivity_levels):
         return True
+    for cols, s in scopes:
+        if impact_of(m_old, cols, s)[0] == "high" and impact_of(m_new, cols, s)[0] == "normal":
+            return True
     cols = sorted(set(m_old.collections) | set(m_new.collections))
     levels = list(dict.fromkeys(list(m_old.sensitivity_levels) + list(m_new.sensitivity_levels)))
     for s in levels:
@@ -87,6 +93,35 @@ def impact_lowering(m_old: SystemModel, m_new: SystemModel) -> bool:
             if impact_of(m_old, [c], s)[0] == "high" and impact_of(m_new, [c], s)[0] == "normal":
                 return True
     return False
+
+
+def delegation_scopes(m: SystemModel) -> list[tuple[list[str], str]]:
+    """Scopes of every non-terminal delegation record and pending renewal, for the §5.3 lowering test."""
+    out = []
+    for rec in m.delegations.values():
+        s = rec["server"]
+        if s.get("state") == "ended":
+            continue
+        out.append((rec["definition"]["scope"]["collections"], rec["definition"]["scope"]["max_sensitivity"]))
+        cand = (s.get("pending_renewal") or {}).get("candidate")
+        if cand:
+            out.append((cand["definition"]["scope"]["collections"], cand["definition"]["scope"]["max_sensitivity"]))
+    return out
+
+
+def agent_authority_changes(m_old: SystemModel, m_new: SystemModel) -> list[str]:
+    """§5.3 agent attributes (C-D1, Codex audit point 3): agents made newly eligible as delegates, or whose
+    recorded owner or affiliation changed. Each such change needs two distinct current founders, because owner
+    decides the own-agent right (§4.2, §23.5) and eligibility decides who can receive delegated authority."""
+    out = []
+    for aid in sorted(m_new.agents):
+        old, new = m_old.agents.get(aid), m_new.agents[aid]
+        if eligible_delegate(m_new, aid) and not eligible_delegate(m_old, aid):
+            out.append(f"newly_eligible:{aid}")
+        if old is not None and (old.get("owner") != new.get("owner") or
+                                old.get("affiliation") != new.get("affiliation")):
+            out.append(f"owner_or_affiliation:{aid}")
+    return out
 
 
 # ---------------------------------------------------------------------------- eligibility (§4.1, §4.2)

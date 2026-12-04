@@ -283,8 +283,16 @@ def _build(tmp: Path, fd: dict, two: bool = True) -> tuple[Path, dict]:
         doc = dict(k.system_doc(f"system/agents/{agent}.yaml"), **attrs)
         if attrs["category"] != "personal_agent":
             doc["affiliation"] = entity
-        r = k.change_system(f"keel://system/agent/{agent}", doc, k.a, k.b if two else k.a)
+        # Making an agent eligible needs two distinct founders, with no single-member exemption (design §5.3,
+        # audit fix F2), so the one-member template is founded with both members and then reduced to one.
+        r = k.change_system(f"keel://system/agent/{agent}", doc, k.a, k.b)
         assert r.status_code == 200, r.text
+    if not two:
+        rights = k.system_doc("system/decision-rights.yaml")
+        rights["governance_layer"] = ["act_founder_a"]
+        r = k.change_system("keel://system/decision-rights", rights, k.b, k.a)
+        assert r.status_code == 200, r.text
+        assert k.service.model().governance_layer == ["act_founder_a"]
     for name, agent in (("design", "agt_design"), ("research", "agt_research_a"), ("personal", "agt_personal"),
                         ("ops", "agt_ops")):
         r = k.post("/v1/credentials", k.a if k.service.model().agents[agent]["owner"] != "act_founder_a" or not two
@@ -300,8 +308,6 @@ def _templates(tmp_path_factory):
     two = tmp_path_factory.mktemp("pa_two")
     out["two"] = _build(two, FOUNDING, True)
     one_fd = copy.deepcopy(FOUNDING)
-    one_fd["governance_layer"] = ["act_founder_a"]
-    one_fd["founding_decision"]["approved_by"] = ["act_founder_a"]
     for g in one_fd["grants"]:
         g["granted_by"] = "act_founder_a"
     one = tmp_path_factory.mktemp("pa_one")
@@ -2005,3 +2011,305 @@ def test_rehearsal_r3_a1687d0_refuses_phase_a_state(pk, tmp_path):
                                    "try:\n    Service(Settings.from_env()).model()\n"
                                    "except Exception as e:\n    print(getattr(e, 'reason_code', repr(e)))\n")
     assert probe.stdout.strip() == "definition_scope_list_required", probe.stdout + probe.stderr
+
+
+# ============================================================================ audit fixes (Codex points 2, 3, 5; C-D1..C-D5)
+def test_f1_propose_metadata_and_frontmatter_reserved_keys_refused(pk):
+    """Codex point 2, first counterexample: /v1/propose metadata carried trust and confirmations."""
+    ref_, _ = pk.ingest(pk.a, "an original for review")
+    body = {"target_ref": ref_, "rationale": "review",
+            "metadata": {"trust": {"origin": "internal"}, "confirmations": ["act_a", "act_b"]}}
+    assert _err(pk.post("/v1/propose", pk.design, body)) == (422, "server_controlled_field",
+                                                            "trust_is_server_controlled")
+    body = {"target_ref": ref_, "rationale": "review", "metadata": {"confirmations": ["act_a"]}}
+    assert _err(pk.post("/v1/propose", pk.design, body))[2] == "confirmations_is_server_controlled"
+    body = {"target_ref": ref_, "rationale": "review", "content": "---\nacceptance: {route: human}\n---\nx"}
+    assert _err(pk.post("/v1/propose", pk.design, body))[2] == "acceptance_is_server_controlled"
+    assert not [p for p in pk.get("/v1/proposals", pk.a).json()["proposals"] if p["kind"] == "item_acceptance"]
+    assert pk.post("/v1/propose", pk.design, {"target_ref": ref_, "rationale": "review",
+                                              "metadata": {"note": "plain data"}}).status_code == 200
+
+
+def test_f1_generation_and_other_server_keys_refused_in_knowledge_metadata(pk):
+    """Codex point 2, second counterexample: /v1/knowledge metadata {"generation": 99} was stored."""
+    for key, value in (("generation", 99), ("dependencies_sha256", "0" * 64), ("base_binding", "full")):
+        for body in ({"collection": "col_design", "content": "x", "metadata": {key: value}},
+                     {"collection": "col_design", "content": f"---\n{key}: {json.dumps(value)}\n---\nx"},
+                     {"collection": "col_design", "content": "x", key: value}):
+            assert _err(pk.post("/v1/knowledge", pk.design, body)) == (
+                422, "server_controlled_field", f"{key}_is_server_controlled"), body
+    ko, _ = pk.human_knowledge("generation target")
+    item = pk.item(ko)
+    kid = ko.rsplit("/", 1)[1]
+    for body in ({"base_revision": item["revision"], "content": "y", "metadata": {"generation": 1}},
+                 {"base_revision": item["revision"], "content": "---\ngeneration: 1\n---\ny"},
+                 {"base_revision": item["revision"], "content": "y", "generation": 1}):
+        assert _err(pk.put(f"/v1/knowledge/{kid}", pk.a, body))[2] == "generation_is_server_controlled", body
+    # the designated request tokens keep working in their positions (V2)
+    assert pk.revise(pk.a, ko, "z").status_code == 200
+    did, _ = _high(pk)
+    assert pk.confirm(pk.b, did).status_code == 200          # `generation` is the confirm endpoint's token
+
+
+def test_f2_owner_change_needs_two_founders_codex_counterexample(pk):
+    """Codex point 3: B owns agt_design and lacks delegate_own_agent; B alone moving the owner must fail."""
+    assert _err(pk.preview(pk.b, pk.defn()))[2] == "delegate_own_agent_right_required"
+    doc = dict(pk.system_doc("system/agents/agt_design.yaml"), owner="act_founder_a")
+    r = pk.change_system("keel://system/agent/agt_design", doc, proposer=pk.b, acceptor=pk.b)
+    assert _err(r) == (422, "refused_by_policy", "impact_downgrade_requires_two_founders")
+    assert pk.service.model().agents["agt_design"]["owner"] == "act_founder_b"
+    assert _err(pk.preview(pk.b, pk.defn()))[2] == "delegate_own_agent_right_required"
+    assert pk.change_system("keel://system/agent/agt_design", doc, proposer=pk.b, acceptor=pk.a).status_code == 200
+    assert pk.service.model().agents["agt_design"]["owner"] == "act_founder_a"
+
+
+def test_f2_newly_eligible_or_affiliation_change_needs_two_founders(pk, pk1):
+    entity = pk.service.model().keel["entity_id"]
+    personal = pk.system_doc("system/agents/agt_personal.yaml")
+    eligible = dict(personal, category="organization_agent", affiliation=entity)
+    r = pk.change_system("keel://system/agent/agt_personal", eligible, proposer=pk.a, acceptor=pk.a)
+    assert _err(r)[2] == "impact_downgrade_requires_two_founders"
+    research = pk.system_doc("system/agents/agt_research_a.yaml")
+    r = pk.change_system("keel://system/agent/agt_research_a", dict(research, affiliation="ent_other"),
+                         proposer=pk.a, acceptor=pk.a)
+    assert _err(r)[2] == "impact_downgrade_requires_two_founders"
+    new_agent = {"id": "agt_new", "owner": "act_founder_a", "purpose": "new", "processors": [],
+                 "data_classes": ["design_system"], "category": "organization_agent", "affiliation": entity}
+    r = pk.change_system("keel://system/agent/agt_new", new_agent, proposer=pk.a, acceptor=pk.a)
+    assert _err(r)[2] == "impact_downgrade_requires_two_founders"
+    # an attribute that changes no authority is still a one-founder change
+    assert pk.change_system("keel://system/agent/agt_personal", dict(personal, purpose="renamed"),
+                            proposer=pk.a, acceptor=pk.a).status_code == 200
+    assert pk.change_system("keel://system/agent/agt_personal", eligible, proposer=pk.a,
+                            acceptor=pk.b).status_code == 200
+    # no single-member exemption (D11)
+    p1 = pk1.system_doc("system/agents/agt_personal.yaml")
+    r = pk1.change_system("keel://system/agent/agt_personal",
+                          dict(p1, category="organization_agent", affiliation=pk1.service.model().keel["entity_id"]),
+                          proposer=pk1.a, acceptor=pk1.a)
+    assert _err(r)[2] == "impact_downgrade_requires_two_founders"
+    r = pk1.change_system("keel://system/agent/agt_personal", dict(p1, owner="act_founder_b"),
+                          proposer=pk1.a, acceptor=pk1.a)
+    assert _err(r)[2] == "impact_downgrade_requires_two_founders"
+
+
+def _two_collections(pk):
+    cols = pk.system_doc("system/collections.yaml")
+    board = next(c for c in cols["collections"] if c["id"] == "col_board")
+    cols["collections"] = [c for c in cols["collections"] if c["id"] in ("col_design", "col_product")]
+    assert pk.change_system("keel://system/collections", cols, proposer=pk.a, acceptor=pk.b).status_code == 200
+    return cols, board
+
+
+def test_f2_collection_add_lowering_existing_scope_needs_two_founders_and_renewal_too(pk):
+    """Codex point 3, second scenario: [A, B] is high as "all collections"; adding board C makes it normal."""
+    from keel.policy import delegation_scopes, impact_lowering
+    cols, board = _two_collections(pk)
+    did, out = pk.create(definition=pk.defn(delegate="agt_research_a",
+                                            scope={"collections": ["col_design", "col_product"]}))
+    assert out["delegation"]["server"]["impact"] == "high"
+    assert "all_collections" in out["delegation"]["server"]["impact_reasons"]
+    assert pk.confirm(pk.b, did).status_code == 200
+    assert pk.record(did)["server"]["state"] == "active"
+    added = dict(cols, collections=cols["collections"] + [board])
+    m_old = pk.service.model()
+    m_new = _model_with(pk, "system/collections.yaml", added)
+    assert impact_lowering(m_old, m_new) is False                   # the pair/wildcard test alone misses it
+    assert impact_lowering(m_old, m_new, delegation_scopes(m_old)) is True
+    r = pk.change_system("keel://system/collections", added, proposer=pk.a, acceptor=pk.a)
+    assert _err(r) == (422, "refused_by_policy", "impact_downgrade_requires_two_founders")
+    assert pk.change_system("keel://system/collections", added, proposer=pk.a, acceptor=pk.b).status_code == 200
+    assert pk.record(did)["server"]["state"] == "suspended"
+    # one founder renewing the now-normal scope must not reactivate it alone
+    pv = pk.post(f"/v1/delegations/{did}/renew/preview", pk.a, {}).json()
+    assert pv["impact"] == "normal" and pv["second_review"] == "required"
+    r = pk.renew(pk.a, did)
+    assert r.status_code == 200, r.text
+    rec = pk.record(did)
+    pending = rec["server"]["pending_renewal"]
+    assert pending and pending["required_confirmations"] == 2 and pending["reason"] == "impact_decreased"
+    assert rec["server"]["generation"] == 1 and rec["server"]["impact"] == "high"
+    _, pr = pk.propose_new(pk.research, "while the renewal waits")
+    assert _err(pk.accept(pk.research, pr, pk.rev_of(pr), did=did))[2] == "record_suspended"
+    r = pk.confirm(pk.b, did, pending["record_sha256"], pending["generation"])
+    assert r.status_code == 200, r.text
+    rec = pk.record(did)
+    assert rec["server"]["generation"] == 2 and rec["server"]["impact"] == "normal"
+    assert rec["server"]["state"] == "active" and rec["server"]["second_review"] == "complete"
+    assert sorted(pk.service.counted_confirmations(pk.service.model(), rec)) == ["act_founder_a", "act_founder_b"]
+    assert pk.accept(pk.research, pr, pk.rev_of(pr), did=did).status_code == 200
+
+
+def test_f2_normal_renewal_of_normal_record_stays_one_founder(pk):
+    did, _ = pk.create()
+    r = pk.renew(pk.a, did)
+    assert r.status_code == 200 and pk.record(did)["server"]["pending_renewal"] is None
+    assert pk.record(did)["server"]["generation"] == 2 and pk.record(did)["server"]["state"] == "active"
+
+
+def test_delegate_read_coverage_missing_reachable_over_http(pk):
+    """Effective sensitivity above the delegate's own read grant while the proposal itself is visible to it."""
+    did, _ = pk.create(pk.a, pk.defn(delegate="agt_ops", scope={"collections": ["col_history"],
+                                                                 "item_kinds": ["knowledge_revision"],
+                                                                 "max_sensitivity": "confidential"}))
+    assert pk.confirm(pk.b, did).status_code == 200
+    r = pk.post("/v1/knowledge", pk.a, {"collection": "col_history", "content": "history v1", "title": "t",
+                                        "sensitivity": "internal"})
+    assert r.status_code == 200, r.text
+    ko, pr = r.json()["refs"]
+    r = pk.accept(pk.b, pr, pk.rev_of(pr), sensitivity_change={"from": "confidential", "to": "internal"})
+    assert r.status_code == 200, r.text
+    r = pk.revise(pk.a, ko, "history v2")
+    assert r.status_code == 200, r.text
+    pr2 = r.json()["refs"][1]
+    r = pk.accept(pk.ops, pr2, pk.rev_of(pr2), did=did)
+    assert _err(r) == (422, "refused_by_policy", "delegate_read_coverage_missing")
+    assert pk.events("delegation_fallback")[-1]["reason"] == "delegate_read_coverage_missing"
+
+
+def test_f3_effect_budget_counts_do_not_scan_fire_history(pk, monkeypatch):
+    """Codex point 5: 10,000 old fires made every budget check visit all of them."""
+    did, _ = pk.create()
+    pk.delegated_knowledge(did, "one recent acceptance")
+    idx = pk.service.idx()
+    rec = pk.record(did)
+    assert pk.service._effect_counts(rec, "agt_design") == (1, 1)
+    old = (datetime.now(timezone.utc) - timedelta(hours=2)).timestamp()
+    for i in range(10_000):
+        idx._window_add(old - i, f"keel://system/delegation/{did}", "agt_design")
+
+    class NoScan(dict):
+        def values(self):
+            raise AssertionError("fire history scanned")
+        items = __iter__ = values
+    monkeypatch.setattr(idx, "fire", NoScan(idx.fire))
+    assert pk.service._effect_counts(rec, "agt_design") == (1, 1)
+    assert len(idx.window) == 1                                   # expired entries pruned once
+    monkeypatch.undo()
+    pk.service.reset_derived_caches()                             # rebuilt from events: same counts
+    assert pk.service._effect_counts(pk.record(did), "agt_design") == (1, 1)
+
+
+def test_f3_only_changed_index_files_are_rewritten(pk, monkeypatch):
+    from keel.indexes import Indexes
+    did, _ = pk.create()
+    pk.delegated_knowledge(did, "zanzibar index note")
+    pk.service.idx()
+    written = []
+    orig = Indexes._serialize
+
+    def spy(self, names):
+        written.append(set(names))
+        return orig(self, names)
+    monkeypatch.setattr(Indexes, "_serialize", spy)
+    assert pk.post("/v1/retrieve", pk.design, {"question": "zanzibar", "purpose": "t"}).status_code == 200
+    pk.service.idx()
+    assert written and set().union(*written) == {"disclosure-index.json"}
+
+
+def test_f3_reversal_reference_index_incremental(pk, monkeypatch):
+    import keel.delegations as dmod
+    for i in range(12):
+        pk.human_knowledge(f"background note {i}")
+    pk.service.reference_index(pk.service.model())               # warm
+    did, _ = pk.create()
+    ko, pr, _ = pk.delegated_knowledge(did, "to be reversed")
+    calls = []
+    orig = dmod.split_frontmatter
+    monkeypatch.setattr(dmod, "split_frontmatter", lambda text: calls.append(1) or orig(text))
+    assert _reverse(pk, ko, outcome="rejected").status_code == 200
+    assert len(calls) <= 2                                        # only the changed objects, never all of them
+    monkeypatch.undo()
+    incremental = pk.service.reference_index(pk.service.model())
+    pk.service._reference_cache = None
+    assert pk.service.reference_index(pk.service.model()) == incremental
+    assert incremental[pr] == [ko.rsplit("/", 1)[1]]
+
+
+def _health(pk):
+    return json.loads((pk.root / "derived/health.json").read_text())["standing_authority"]
+
+
+def test_f4_unreadable_stored_summary_records_unhealthy(pk):
+    """Codex point 5, daily-job counterexample: read_bytes() raised before the try/except."""
+    did, _ = pk.create()
+    day = _tomorrow()
+    assert automation.check_automation(pk.service, day)["passed"] is True
+    assert _health(pk)["healthy"] is True
+    path = automation.summary_path(pk.service, day)
+    path.unlink()
+    path.mkdir()                                                  # exists, but cannot be read
+    with pytest.raises(OSError):
+        automation.check_automation(pk.service, day)
+    h = _health(pk)
+    assert h["healthy"] is False and "IsADirectoryError" in h["detail"]["reason"]
+    _, pr = pk.propose_new(pk.design, "while oversight is unhealthy")
+    assert _err(pk.accept(pk.design, pr, pk.rev_of(pr), did=did))[2] == "oversight_unavailable"
+
+
+def test_f4_checksum_mismatch_records_unhealthy(pk):
+    did, _ = pk.create()
+    day = _tomorrow()
+    automation.check_automation(pk.service, day)
+    automation.summary_path(pk.service, day).write_bytes(b"{}")
+    out = automation.check_automation(pk.service, day)
+    assert out["passed"] is False and out["repeated"] is True
+    h = _health(pk)
+    assert h["healthy"] is False and h["detail"]["reason"] == "stored_summary_mismatch"
+    _, pr = pk.propose_new(pk.design, "after a checksum mismatch")
+    assert _err(pk.accept(pk.design, pr, pk.rev_of(pr), did=did))[2] == "oversight_unavailable"
+
+
+def test_cd3_pre_migration_human_rejection_backfilled_into_override_registry(pk):
+    """C-D3: a legacy item_rejected (no acceptance, no content_sha256) still blocks byte-identical content."""
+    import shutil as _sh
+    did, _ = pk.create()
+    text = "rejected before the migration"
+    ko, pr = pk.propose_new(pk.a, text)
+    p = pk.service.authenticate(pk.a, "rq_legacy")
+    with pk.service.store.write_lock():
+        pk.service.emit("item_rejected", p, "rq_legacy", role="approver", collection="col_design",
+                        sensitivity="internal", related=[ko, pr], target_ref=ko, proposal_ref=pr,
+                        target_revision=pk.rev_of(pr), reason="legacy")
+    assert "content_sha256" not in pk.events("item_rejected")[-1]
+    assert f"content:{sha256_hex(text.encode())}" in pk.service.idx().overrides
+    _, pr2 = pk.propose_new(pk.design, text)
+    assert _err(pk.accept(pk.design, pr2, pk.rev_of(pr2), did=did))[2] == "human_override_on_record"
+    _sh.rmtree(pk.root / "derived")
+    (pk.root / "derived").mkdir()
+    k2 = pk.restart()
+    assert f"content:{sha256_hex(text.encode())}" in k2.service.idx().overrides
+    assert f"content:{sha256_hex(text.encode())}" in json.loads(
+        (k2.root / "derived/override-registry.json").read_bytes())
+
+
+def test_cd4_agent_sees_only_definition_state_expiry_and_generation(pk):
+    did, _ = pk.create()
+    full = pk.get(f"/v1/delegations/{did}", pk.a).json()
+    assert "dependencies" in full["server"] and full["server"]["dependencies"]["grants"]
+    allowed = {"id", "ref", "form", "definition", "generation", "state", "effective_state", "effective_expires_at",
+               "effective_until"}
+    got = pk.get(f"/v1/delegations/{did}", pk.design).json()
+    assert set(got) - {"request_id"} == allowed, got
+    assert got["generation"] == 1 and got["effective_state"] == "active"
+    listed = pk.get("/v1/delegations", pk.design).json()["delegations"]
+    assert [set(v) for v in listed] == [allowed]
+    blob = json.dumps(listed) + json.dumps(got)
+    for secret in ("dependencies", "decision_rights", "eligible_confirmers", "col_board", "dr_grants", "confirmations"):
+        assert secret not in blob, secret
+
+
+def test_cd5_item_acceptance_submitter_aligned_in_acceptance_and_automation(pk):
+    did, _ = pk.create()
+    ref_, _ = pk.ingest(pk.a, "an original submitted by a founder")
+    r = pk.post("/v1/propose", pk.design, {"target_ref": ref_, "rationale": "accept the original"})
+    assert r.status_code == 200, r.text
+    pr = r.json()["refs"][0]
+    r = pk.accept(pk.design, pr, pk.rev_of(pr), did=did)
+    assert r.status_code == 200, r.text
+    ev = pk.events("item_accepted")[-1]
+    assert ev["acceptance"]["submitted_by"] == ev["automation"]["submitter"]
+    from keel.indexes import principal_object
+    orig = pk.service.store.original_meta(ref_.rsplit("/", 1)[1])
+    assert ev["automation"]["submitter"] == principal_object(orig["received_by"])
+    assert ev["automation"]["submitter"]["actor_id"] == "act_founder_a"

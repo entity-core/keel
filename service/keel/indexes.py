@@ -6,8 +6,10 @@ Each index follows the status-index pattern: verify, extend from new verified re
 """
 from __future__ import annotations
 
+import bisect
 import copy
 import json
+from datetime import datetime, timedelta, timezone
 
 from .util import KeelError, canonical_json
 
@@ -16,6 +18,23 @@ OUTCOME_OF = {"item_accepted": "accepted", "item_rejected": "rejected", "item_de
 INDEX_FILES = ("acceptance-index.json", "proposal-index.json", "authority-index.json", "fire-index.json",
                "fallback-index.json", "override-registry.json", "disclosure-index.json")
 DISCLOSURE_KEEP = 100
+EFFECT_WINDOW_SECONDS = 3600
+# Which persisted index file each kind of record touches; only those files are rewritten (F3).
+FILE_OF = {"acceptance": "acceptance-index.json", "proposals": "proposal-index.json",
+           "authority": "authority-index.json", "fire": "fire-index.json", "fallback": "fallback-index.json",
+           "overrides": "override-registry.json", "disclosure": "disclosure-index.json"}
+
+
+def _epoch(value: str | None) -> float | None:
+    if not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
 
 
 def principal_object(value) -> dict | None:
@@ -67,6 +86,15 @@ class Indexes:
         self.reversals: list[str] = []
         self.received: dict[str, str] = {}
         self.disclosure: dict[str, dict] = {}
+        # Effect-budget window (§7.7, F3): accepted fires of the trailing hour only, sorted by time, with
+        # per-record and per-agent counters; pruned from the front, so a budget check never visits the history.
+        self.window: list[tuple[float, int, str | None, str | None]] = []
+        self.window_seq = 0
+        self.window_records: dict[str, int] = {}
+        self.window_agents: dict[str, int] = {}
+        # Pre-Phase A human rejections without a content digest, backfilled from stored proposal bodies (C-D3).
+        self.legacy_rejections: list[tuple[str, str]] = []
+        self.dirty: set[str] = set(FILE_OF.values())
 
     # ------------------------------------------------------------------ build
     def refresh(self, store) -> bool:
@@ -82,15 +110,19 @@ class Indexes:
             self.count = len(recs)
             self.last_id = recs[-1].get("event_id")
             changed = True
+        if self.legacy_rejections:
+            self._backfill_rejections(store)
         audit = store.audit._verified_records
         if self.audit_count > len(audit) or (self.audit_count and
                                              audit[self.audit_count - 1].get("audit_id") != self.audit_last):
             self.disclosure = {}
             self.audit_count = 0
+            self.dirty.add(FILE_OF["disclosure"])
         if self.audit_count < len(audit):
             for rec in audit[self.audit_count:]:
                 if rec.get("record_type") == "context_receipt":
                     self._disclose(rec)
+                    self.dirty.add(FILE_OF["disclosure"])
             self.audit_count = len(audit)
             self.audit_last = audit[-1].get("audit_id")
             changed = True
@@ -105,6 +137,49 @@ class Indexes:
             if rec.get("recipient") and rec["recipient"] not in d["recipients"]:
                 d["recipients"].append(rec["recipient"])
 
+    def _backfill_rejections(self, store) -> None:
+        """C-D3 (design §10.4, RA §4.5): a human `item_rejected` written before Phase A carries no
+        `content_sha256`. Its rejected bytes are still the stored proposal body, which proposals never rewrite
+        (closing and reversal change only frontmatter), so the override key is derived from it here. Entries whose
+        proposal file is not in the trusted head yet stay pending and are retried on the next refresh."""
+        from .util import sha256_hex
+        files = store.snapshot()
+        pending = []
+        for proposal_ref, eid in self.legacy_rejections:
+            data = files.get(f"proposals/{proposal_ref.rsplit('/', 1)[-1]}.md")
+            end = data.find(b"\n---\n", 4) if data is not None and data.startswith(b"---\n") else -1
+            if end < 0:
+                pending.append((proposal_ref, eid))
+                continue
+            self.overrides.add(f"content:{sha256_hex(data[end + 5:])}")
+            self.dirty.add(FILE_OF["overrides"])
+        self.legacy_rejections = pending
+
+    def _window_add(self, epoch: float | None, record_ref: str | None, agent: str | None) -> None:
+        if epoch is None:
+            return
+        self.window_seq += 1
+        bisect.insort(self.window, (epoch, self.window_seq, record_ref, agent))
+        self.window_records[record_ref] = self.window_records.get(record_ref, 0) + 1
+        self.window_agents[agent] = self.window_agents.get(agent, 0) + 1
+
+    def effect_counts(self, record_ref: str, agent: str, now: datetime | None = None) -> tuple[int, int]:
+        """Accepted fires in the trailing hour for a record and an agent: O(expired entries), never O(history)."""
+        cutoff = ((now or datetime.now(timezone.utc)) - timedelta(seconds=EFFECT_WINDOW_SECONDS)).timestamp()
+        drop = 0
+        while drop < len(self.window) and self.window[drop][0] < cutoff:
+            _, _, r, a = self.window[drop]
+            self.window_records[r] -= 1
+            self.window_agents[a] -= 1
+            if not self.window_records[r]:
+                del self.window_records[r]
+            if not self.window_agents[a]:
+                del self.window_agents[a]
+            drop += 1
+        if drop:
+            del self.window[:drop]
+        return self.window_records.get(record_ref, 0), self.window_agents.get(agent, 0)
+
     def _apply(self, ev: dict) -> None:
         et = ev.get("event_type")
         eid = ev.get("event_id")
@@ -112,11 +187,14 @@ class Indexes:
             self.received.setdefault(ev["target_ref"], eid)
         if et in OUTCOME_OF:
             self._disposition(ev)
+            self.dirty.update((FILE_OF["acceptance"], FILE_OF["proposals"], FILE_OF["overrides"]))
         elif et == "state_reverted":
             self._reverted(ev)
+            self.dirty.update((FILE_OF["acceptance"], FILE_OF["overrides"]))
         elif et in ("delegation_created", "delegation_confirmed", "delegation_renewed",
                     "delegation_state_changed", "delegation_ended"):
             self._lifecycle(ev)
+            self.dirty.add(FILE_OF["authority"])
         elif et == "delegation_applied" and ev.get("fire_key"):     # scoped projections omit the key
             key = ev.get("fire_key")
             if key in self.fire:
@@ -125,7 +203,11 @@ class Indexes:
                               "record_ref": ev.get("record_ref"), "agent": ev.get("agent"),
                               "canonical_ref": ev.get("canonical_ref"), "time": ev.get("recorded_time"),
                               "event_id": eid}
+            if ev.get("outcome") == "accepted":
+                self._window_add(_epoch(ev.get("recorded_time")), ev.get("record_ref"), ev.get("agent"))
+            self.dirty.add(FILE_OF["fire"])
         elif et == "delegation_fallback":
+            self.dirty.add(FILE_OF["fallback"])
             if ev.get("dedup_key"):
                 self.fallback_keys.add(ev["dedup_key"])
             self.fallback[f"{ev.get('canonical_ref')}|{version_key(ev.get('version'))}"] = {
@@ -149,6 +231,9 @@ class Indexes:
                                                 else None)
             if sha:
                 self.overrides.add(f"content:{sha}")
+            elif ev.get("proposal_ref") and str(ev.get("target_ref", "")).startswith("keel://knowledge/ko_"):
+                # legacy knowledge rejection: the rejected bytes are the proposal body (C-D3)
+                self.legacy_rejections.append((ev["proposal_ref"], ev["event_id"]))
         target = ev.get("target_ref")
         if not is_canonical(target):
             return
@@ -248,18 +333,30 @@ class Indexes:
         return out
 
     # ------------------------------------------------------------------ persistence
+    def dirty_files(self) -> dict[str, bytes]:
+        """Only the index files whose records changed since the last write (F3); clears the dirty set."""
+        names, self.dirty = self.dirty, set()
+        if not names:
+            return {}
+        return self._serialize(names)
+
     def files(self) -> dict[str, bytes]:
-        acc = {r: {"current": s["current"], "versions": s["versions"], "history": s["history"]}
-               for r, s in sorted(self.acceptance.items())}
-        return {
-            "acceptance-index.json": canonical_json(acc),
-            "proposal-index.json": canonical_json(self.proposals),
-            "authority-index.json": canonical_json(self.authority),
-            "fire-index.json": canonical_json({"fires": self.fire, "duplicates": self.fire_duplicates}),
-            "fallback-index.json": canonical_json(self.fallback),
-            "override-registry.json": canonical_json(sorted(self.overrides)),
-            "disclosure-index.json": canonical_json(self.disclosure),
-        }
+        return self._serialize(set(FILE_OF.values()))
+
+    def _serialize(self, names: set[str]) -> dict[str, bytes]:
+        out = {}
+        if FILE_OF["acceptance"] in names:
+            out[FILE_OF["acceptance"]] = canonical_json(
+                {r: {"current": s["current"], "versions": s["versions"], "history": s["history"]}
+                 for r, s in sorted(self.acceptance.items())})
+        simple = {FILE_OF["proposals"]: lambda: self.proposals, FILE_OF["authority"]: lambda: self.authority,
+                  FILE_OF["fire"]: lambda: {"fires": self.fire, "duplicates": self.fire_duplicates},
+                  FILE_OF["fallback"]: lambda: self.fallback, FILE_OF["overrides"]: lambda: sorted(self.overrides),
+                  FILE_OF["disclosure"]: lambda: self.disclosure}
+        for name, value in simple.items():
+            if name in names:
+                out[name] = canonical_json(value())
+        return {n: out[n] for n in INDEX_FILES if n in out}
 
     def snapshot(self) -> dict:
         """Comparable view for the replay test (§13)."""

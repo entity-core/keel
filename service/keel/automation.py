@@ -163,14 +163,29 @@ def build_report(service, day: str, reconciled: list[dict]) -> dict:
 
 
 # ---------------------------------------------------------------------------- the daily job (§11.2)
+def _reason(exc: BaseException) -> str:
+    code = getattr(exc, "reason_code", None) or getattr(exc, "error", None)
+    return f"{type(exc).__name__}:{code}" if code else type(exc).__name__
+
 def check_automation(service, day: str | None = None) -> dict:
     day = _day(day)
     st = service.store
     with st.write_lock():
-        runs = st.secret_load("automation-runs.json", {})
-        if day in runs:     # repeat-safe: verify and return the stored result
-            path = summary_path(service, day)
-            ok = path.exists() and sha256_hex(path.read_bytes()) == runs[day]
+        # §11.2 "Any exception sets it to False with the reason": the run register and the repeat-safe
+        # verification are part of the job, so their failures record the unhealthy state too (F4).
+        try:
+            runs = st.secret_load("automation-runs.json", {})
+            repeated = day in runs
+            if repeated:    # repeat-safe: verify and return the stored result
+                path = summary_path(service, day)
+                ok = path.exists() and sha256_hex(path.read_bytes()) == runs[day]
+        except BaseException as exc:
+            service.set_health("standing_authority", False, {"reason": _reason(exc), "date": day})
+            raise
+        if repeated:
+            if not ok:
+                service.set_health("standing_authority", False,
+                                   {"reason": "stored_summary_mismatch", "date": day})
             return {"check": "automation", "passed": ok, "date": day, "summary_sha256": runs[day],
                     "repeated": True, "problems": [] if ok else ["stored summary does not verify"]}
         st.begin_transaction({"key": f"automation:{day}", "endpoint": "cli automation"})
@@ -194,7 +209,7 @@ def check_automation(service, day: str | None = None) -> dict:
         except BaseException as exc:
             st.recover_transaction()
             service.reset_derived_caches()
-            service.set_health("standing_authority", False, {"reason": type(exc).__name__})
+            service.set_health("standing_authority", False, {"reason": _reason(exc), "date": day})
             raise
         service.set_health("standing_authority", True, {"date": day, "reconciled": len(reconciled),
                                                          "summary_sha256": sha})
