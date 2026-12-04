@@ -54,7 +54,10 @@ RA's guarantees, plus what is deferred. Section numbers refer to the RA.
     `override-registry.json`, `disclosure-index.json` and `reference-index.json`, all incremental by head and
     rebuildable from authenticated logs alone, plus the daily automation report
     `derived/automation/summary-YYYY-MM-DD.json` (format `keel-automation-summary/1`). Effect-budget counters
-    are in memory and rebuilt from `delegation_applied` events at start.
+    are in memory and rebuilt from `delegation_applied` events at start, as a time-sorted window of the
+    trailing hour with per-record and per-agent counts, pruned from the front. Only the index files whose
+    records changed are rewritten; the reference index re-parses only the knowledge files changed since its
+    cached head (audit fix F3).
 12. **Secrets store** is plain JSON under `secrets/` (mode 0700/0600): `credentials.json` (hashes only),
     `idempotency.json`, own-commit list, trusted head, `bootstrap.done`, signer allow-list.
 
@@ -477,7 +480,7 @@ with the tests that cover it. All tests are in `tests/test_delegations_phase_a.p
 | C3 | `security_class` attribute (data class and collection) with values `ordinary`, `foundation`, `board`. Union (most restrictive) inheritance. Unknown or missing means high. Writes of unknown values are refused. | `test_impact_by_security_class_not_collection_id`, `test_collection_override_cannot_remove_data_class_restriction`, `test_unknown_or_missing_security_class_is_high` |
 | C4 | `high_impact_from` classification attribute, default `confidential`. Unknown level means everything high. | `test_sensitivity_rank_threshold_custom_ladder_and_missing_threshold` |
 | C5 | A collection whose `default_sensitivity` is at or above the threshold is high impact. | `test_collection_default_confidential_makes_scope_high` |
-| C6 | Downgrade protection: distinct proposer and accepter, both governance members. Impossible with one member. The lowering test runs over (collection, level) pairs. | `test_impact_downgrade_requires_distinct_proposer_and_accepter`, `test_impact_downgrade_impossible_in_single_member_layer` |
+| C6 | Downgrade protection: distinct proposer and accepter, both governance members. Impossible with one member. The lowering test runs over (collection, level) pairs, `["*"]`, and the scope of every existing delegation record and pending renewal; agent changes that make an agent newly eligible or change `owner` or `affiliation` count too. A renewal whose impact decreased since its last confirmed generation needs two founders. | `test_impact_downgrade_requires_distinct_proposer_and_accepter`, `test_impact_downgrade_impossible_in_single_member_layer`, `test_f2_owner_change_needs_two_founders_codex_counterexample`, `test_f2_newly_eligible_or_affiliation_change_needs_two_founders`, `test_f2_collection_add_lowering_existing_scope_needs_two_founders_and_renewal_too`, `test_f2_normal_renewal_of_normal_record_stays_one_founder` |
 | C7 | Agent attributes `category` (`organization_agent`, `founder_agent`, `personal_agent`), `affiliation`, `automation_summary_recipient`. `owner` is required for eligibility. "Own agent" means recorded owner. | `test_personal_uncategorized_foreign_affiliation_ownerless_agents_ineligible`, `test_own_agent_normal_requires_delegate_own_agent_right_and_shows_notice`, `test_own_agent_high_needs_non_owner_confirmer`, `test_feed_projection_for_recipient_agent_withholds_invisible`, `test_feed_refused_for_non_recipient_agent` |
 | C8 | D1 reading: creation also requires `grant_issue`. New decision-right kind `delegate_own_agent` with scope key `max_impact`. | `test_create_requires_governance_member_grant_issue_and_accept_per_collection`, `test_create_requires_read_coverage_and_editing_for_knowledge_kinds`, `test_own_agent_normal_requires_delegate_own_agent_right_and_shows_notice`, `test_delegate_own_agent_right_not_self_grantable_in_multi_member`, `test_authorizer_losing_grant_issue_accept_read_or_edit_stops_use` |
 | C9 | Any dependency change suspends (stricter than widening only). The dependency set is the `dependencies` block. | `test_collection_removal_making_scope_all_collections_suspends`, `test_grant_revoke_and_reissue_does_not_revive_old_confirmations`, `test_decision_right_or_role_change_suspends_dependent_delegations`, `test_pending_renewal_discarded_on_dependency_change`, `test_eligible_confirmer_policy_change_suspends_even_before_confirming` |
@@ -533,8 +536,46 @@ confirming a current generation that is not effectively awaiting or active is `4
 confirm, renew or end on an ended record is `409 already_ended`. The own-agent right is required only at
 normal impact (§4.3 `max_impact`, §7.4). The human sensitivity-lowering acknowledgement applies to the
 `accepted` outcome. For `item_acceptance`, both the proposal author and the original's submitter must be in
-`scope.submitters`. The acceptance index keeps the latest event per canonical ref and version, because
+`scope.submitters`; the one submitter named by `acceptance.submitted_by` and `automation.submitter` is the
+original's `received_by` (design §7.1, audit C-D5). The acceptance index keeps the latest event per canonical ref and version, because
 human dispositions of revision proposals target the knowledge object's ref. A high-impact renewal of an
 expired or suspended record is kept as `pending_renewal` as well; it has no usable terms until the second
-founder confirms. Legacy knowledge rejections carry no content digest, so only new events feed the override
-registry for knowledge.
+founder confirms. Legacy knowledge rejections carry no content digest; the override registry derives it from
+the stored proposal body (audit C-D3, below).
+
+### Audit fixes (2026-12-04)
+
+The Codex code audit of `5c6e02f` (points 2, 3 and 5) and the conformance audit (C-D1 to C-D5) found places
+where the code did not match design v3.1. The fixes keep the design's intent; where a fix needed a reading of
+the design, the reading is stated here. All tests are in `tests/test_delegations_phase_a.py`.
+
+| Fix | What changed | Tests |
+| --- | --- | --- |
+| F1 (Codex 2) | Reserved keys are refused unconditionally at the top level of the body, of JSON `metadata` and of YAML frontmatter in string `content`, on `POST /v1/propose` as well as `POST /v1/knowledge` and `PUT /v1/knowledge/{id}` (§3.3). `generation`, `dependencies_sha256` and `base_binding` joined `RESERVED_LABEL_KEYS`: they are server-controlled in §3.2 and §7.6, and `generation` is a request token only on confirm (V2). Request tokens still work only in their designated positions. System-change content given as a YAML object is a System definition, not client metadata, and is validated by the System model instead. | `test_f1_propose_metadata_and_frontmatter_reserved_keys_refused`, `test_f1_generation_and_other_server_keys_refused_in_knowledge_metadata` |
+| F2 (Codex 3, C-D1) | Decision D1 below. The lowering test also evaluates every existing delegation scope under the old and new models (Codex's `[A,B]` collection-add scenario). A renewal whose impact went from high to normal is held in `pending_renewal` with `required_confirmations: 2` and `reason: impact_decreased`; the preview reports `second_review: required` (that field is outside the reviewed terms, so the candidate digest is unchanged). | `test_f2_owner_change_needs_two_founders_codex_counterexample`, `test_f2_newly_eligible_or_affiliation_change_needs_two_founders`, `test_f2_collection_add_lowering_existing_scope_needs_two_founders_and_renewal_too`, `test_f2_normal_renewal_of_normal_record_stays_one_founder` |
+| F3 (Codex 5, work bounds) | The effect budget reads a time-sorted trailing-hour window with counters instead of scanning the fire history (§7.7). Only changed index files are rewritten. The reference index is maintained incrementally from the knowledge files changed between the cached and the trusted head (`git diff --name-only`), so reversal no longer parses every knowledge object (§10.3). A full rebuild still happens once after a restart or when the cached head is unknown. Serializing a changed index file remains proportional to that file. | `test_f3_effect_budget_counts_do_not_scan_fire_history`, `test_f3_only_changed_index_files_are_rewritten`, `test_f3_reversal_reference_index_incremental`, `test_derived_indexes_rebuild_identical` |
+| F4 (Codex 5, daily job) | Every exception in `keel check automation`, including reading the run register or the stored summary on a repeat run, and a stored summary whose checksum no longer matches, set `standing_authority` to unhealthy with a reason (§11.2), so delegated acceptance stops (§11.4). A verified repeat run leaves health unchanged. | `test_f4_unreadable_stored_summary_records_unhealthy`, `test_f4_checksum_mismatch_records_unhealthy` |
+| C-D3 | Human `item_rejected` events written before Phase A have no `content_sha256`. While the index is built, the override key of a legacy knowledge rejection (a `ko_` target with a `proposal_ref`) is derived from the stored proposal body, which proposals never rewrite. This backfill is the design's §10.4 and RA §4.5 promise ("no exception"), so no caveat is needed. Legacy rejections of originals and item acceptances were already keyed by the original's digest (`target_revision`). | `test_cd3_pre_migration_human_rejection_backfilled_into_override_registry` |
+| C-D4 | Agent runtimes get only `id`, `ref`, `form`, `definition`, `generation`, `state`, `effective_state`, `effective_expires_at` and `effective_until` from `GET /v1/delegations[/{id}]` (and so from `keel_list_my_delegations`). Founders keep the full record view. | `test_cd4_agent_sees_only_definition_state_expiry_and_generation` |
+| C-D5 | `acceptance.submitted_by` (§8.1) and `automation.submitter` (§9.2) name the same authenticated submitter. For `item_acceptance` that is the original's `received_by` (§7.1: "the proposal (author) and the underlying original (submitter)"). | `test_cd5_item_acceptance_submitter_aligned_in_acceptance_and_automation` |
+| Test gap | The `delegate_read_coverage_missing` refusal is reachable over HTTP: a knowledge revision in a collection whose default sensitivity is above the delegate's read grant, while the proposal itself is visible to the delegate. | `test_delegate_read_coverage_missing_reachable_over_http` |
+
+**Decision D1: agent attributes under the downgrade rule (§5.3, owner decision Q3, EIOS §23.5).** §5.3
+lists `category`, `owner` and `affiliation` among the changes it covers, but the impact test alone never looks
+at agents. The reading built: an accepted `keel://system/agent/<id>` change needs two distinct current human
+governance members (proposer and accepter) when it makes an agent newly eligible as a delegate (category,
+affiliation, owner or state; a new eligible agent counts) or changes the agent's recorded `owner` or
+`affiliation`. The owner decides the own-agent right, so one founder must not be able to move an agent out
+of their own-agent restriction. A category change between two eligible categories, or any other attribute,
+stays a one-founder change. The refusal uses the §5.3 code `impact_downgrade_requires_two_founders`. There
+is no single-member exemption: in a one-member governance layer, agents can be made eligible only while a
+second member exists (the test template for that layer is founded with two members and then reduced).
+
+**Decision D2: §9.5 per-version keying of the acceptance index.** §9.5 says "per canonical ref: the latest
+event wins". The index keeps, per canonical ref, the current entry (the latest event) and, beside it, the
+latest entry per version (`object_revision`, else `revision`). Labels, trust and status read the current
+entry for originals and the entry of the object's current version for knowledge. The version entries are
+needed because human dispositions of revision proposals target the knowledge object's ref, and because
+reversal restores the previous revision's own acceptance and trust (§8.2, §10.3). This keeps "latest event
+wins" for the current state and adds no authority.
+
