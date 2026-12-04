@@ -17,8 +17,10 @@ from typing import Any, Callable
 
 import yaml
 
-from .validation import validate_request
+from .validation import RESERVED_LABEL_KEYS, refuse_reserved_top_level, validate_request
 from .config import Settings
+from .delegations import Authorization, DelegationsMixin
+from .policy import impact_lowering, ko_object_revision, proposal_object_revision
 from .model import (DECISION_RIGHT_KINDS, GRANT_OPERATIONS, SYSTEM_DIRS, TEXT_FILES, Grant, SystemModel,
                     grant_from_dict, system_path)
 from .search import bm25, excerpt
@@ -37,6 +39,10 @@ GOVERNANCE_EVENT_TYPES = {
     "intake_package_imported", "export_produced", "restore_rehearsed", "grounding_check_run", "incident_recorded",
     "erasure_recorded", "decision_approved", "decision_rejected", "approval_granted", "approval_denied",
     "item_received", "decision_proposed", "state_reverted", "policy_updated",
+    # Phase A (design §9.1): reserved from clients
+    "delegation_created", "delegation_confirmed", "delegation_renewed", "delegation_state_changed",
+    "delegation_ended", "delegation_applied", "delegation_fallback", "automation_summary_produced",
+    "automation_burst_detected",
 }
 OUTCOMES = {"accepted": "item_accepted", "rejected": "item_rejected", "deferred": "item_deferred",
             "conflicted": "item_conflicted"}
@@ -81,7 +87,7 @@ def _proposal_header(data: bytes, ident: str | None = None) -> tuple[dict, int] 
 
 
 FUNCTIONS = ["contract_service", "intake", "retrieval", "governance", "audit", "integrity_checks", "exports",
-             "intake_packages", "enrichment", "channel_agent"]
+             "intake_packages", "enrichment", "channel_agent", "standing_authority"]
 
 # Credential-shaped material that intake quarantines (RA §3.1, §7.1). Deliberately simple.
 SECRET_PATTERNS = [
@@ -134,7 +140,7 @@ def coordinated(fn):
     return run
 
 
-class Service:
+class Service(DelegationsMixin):
     def __init__(self, settings: Settings):
         self.settings = settings
         self.store = Store(settings)
@@ -147,6 +153,9 @@ class Service:
         self._ref_state = None
         self._rate: dict[str, deque[float]] = defaultdict(deque)
         self._status_cache: tuple[str, dict] | None = None
+        self._indexes = None                        # Phase A derived indexes (§9.5)
+        self._reference_cache = None
+        self._attempts: dict[str, deque[float]] = {}   # in-memory delegated attempt budget (§7.7)
 
     # ================================================================== state
     @coordinated
@@ -216,7 +225,9 @@ class Service:
         """RA §5.5: recipient, grant, purpose, returned refs with hashes, transformations. No content."""
         return self.audit("context_receipt", p, request_id=rid, operation=operation, purpose=purpose,
                           recipient=p.caller_id, grant_ids=sorted(set(grants)),
-                          returned=[{"ref": i["ref"], "sha256": i["sha256"]} for i in items],
+                          returned=[dict({"ref": i["ref"], "sha256": i["sha256"]},
+                                         **(self.short_label(i) if "kind" in i and "meta" in i else {}))
+                                    for i in items],
                           transformations=transformations)
 
     def incident(self, incident_type: str, p: Principal | None, rid: str | None, **details) -> None:
@@ -367,8 +378,7 @@ class Service:
                 cache = e.status == 409 and e.reason_code == "stale_base_revision"
                 if not keep:
                     self.store.recover_transaction()
-                    self._models = {}
-                    self._status_cache = None
+                    self.reset_derived_caches()
                 if not cache:
                     if keep:
                         self.store.finish_transaction()
@@ -381,8 +391,7 @@ class Service:
                 err = e
             except BaseException:
                 self.store.recover_transaction()
-                self._models = {}
-                self._status_cache = None
+                self.reset_derived_caches()
                 raise
             index[index_key] = {"body_sha256": body_hash, "status": status, "response": stored,
                                 "endpoint": endpoint, "time": utc_now()}
@@ -395,25 +404,16 @@ class Service:
     # ================================================================== status index (derived)
     @coordinated
     def status_index(self) -> dict[str, str]:
-        """Status of originals and other non-knowledge items, rebuilt from acceptance events (RA §3.7)."""
-        if self.store.events.verify_authenticated():
-            raise KeelError(503, "keel_blocked", "ledger_integrity_failed")
+        """Status of originals, from the acceptance index rebuilt from acceptance events (RA §3.7, design §9.5)."""
+        idx = self.idx()
         head = self.store.events.head()
         if self._status_cache and self._status_cache[0] == head:
             return self._status_cache[1]
-        idx: dict[str, str] = {}
-        rev = {e: o for o, e in OUTCOMES.items()}
-        if self._status_cache:
-            idx.update(self._status_cache[1])
-        start = getattr(self, "_status_record_count", 0) if self._status_cache else 0
-        for ev in self.store.events._verified_records[start:]:
-            if ev["event_type"] in rev and ev.get("target_ref", "").startswith("keel://originals/"):
-                idx[ev["target_ref"]] = rev[ev["event_type"]]
-        self._status_record_count = len(self.store.events._verified_records)
+        out = idx.status_of_originals()
         self.store.journal_path(self.store.derived / "status-index.json")
-        (self.store.derived / "status-index.json").write_bytes(canonical_json(idx))
-        self._status_cache = (head, idx)
-        return idx
+        (self.store.derived / "status-index.json").write_bytes(canonical_json(out))
+        self._status_cache = (head, out)
+        return out
 
     # ================================================================== items
     def resolve(self, m: SystemModel, target: str) -> dict:
@@ -487,7 +487,8 @@ class Service:
         meta = item["meta"]
         view = {"ref": item["ref"], "id": item["id"], "kind": item["kind"], "collection": item["collection"],
                 "sensitivity": item["sensitivity"], "status": item["status"], "revision": item["revision"],
-                "sha256": item["sha256"], "origin": self.trust_origin(item)}
+                "sha256": item["sha256"], "origin": self.trust_origin(item),
+                "object_revision": self.object_revision_of(item)}
         view.update(self.labels(m, item))
         if item["kind"] == "original":
             view.update(media_type=meta.get("media_type"), title=meta.get("title"), size=meta.get("size"),
@@ -595,37 +596,6 @@ class Service:
                            reverse=True)[:proposal_cap]
         out += [(self._materialize_proposal(m, h), g) for h, g in props]
         return out, truncated
-
-    @staticmethod
-    def trust_origin(item: dict) -> str:
-        """Service-authoritative content-trust label (Principle 28). Never read from client metadata."""
-        if item["kind"] == "knowledge":
-            return "internal"
-        if item["kind"] == "original":
-            return item["meta"].get("origin") or "external_untrusted"
-        return "external_untrusted"
-
-    def labels(self, m: SystemModel, item: dict) -> dict:
-        """Provenance, reported separately from status and acceptance (spec §20.2, §20.6).
-
-        `origin` remains the content-trust label for agents (Principle 28). The service does not assert a
-        spec §21.4 `origin_class`; that belongs to a later classification step.
-        """
-        meta = item["meta"]
-        if item["kind"] == "original":
-            return {"provenance": {"submitted_by": meta.get("received_by"), "source": meta.get("source"),
-                                   "received_time": meta.get("received_time"),
-                                   "intake_package": meta.get("intake_package")}}
-        if item["kind"] == "knowledge":
-            raw = m.files.get(f"proposals/{parse_ref(meta['accepted_from'])[1]}.md") \
-                if meta.get("accepted_from") else None
-            head = _proposal_header(raw) if raw is not None else None
-            pr = head[0] if head else {}
-            prov = {"submitted_by": pr.get("author"), "source": None, "received_time": pr.get("created"),
-                    "accepted_by": meta.get("accepted_by"), "accepted_from": meta.get("accepted_from")}
-        else:
-            prov = {"submitted_by": meta.get("author"), "source": None, "received_time": meta.get("created")}
-        return {"provenance": prov}
 
     @coordinated
     def list_items(self, p: Principal, rid: str, collection: str | None, status: str | None,
@@ -823,6 +793,9 @@ class Service:
             raise KeelError(400, "invalid_request", "content_required")
         self._reject_server_fields(body, current if current is not None else None)
         fm, text = split_frontmatter(content)
+        # Reserved label keys are refused unconditionally, even when equal (design §3.3, B4).
+        refuse_reserved_top_level(body.get("metadata") if isinstance(body.get("metadata"), dict) else None)
+        refuse_reserved_top_level(fm)
         meta = dict(body.get("metadata") or {})
         meta.update(fm)
         # YAML-derived fields must obey the same schema as JSON metadata.
@@ -834,6 +807,7 @@ class Service:
         return meta, text
 
     def knowledge_create(self, p: Principal, body: dict, rid: str, idem: str) -> dict:
+        refuse_reserved_top_level(body)
         m = self.model()
         self._reject_server_fields(body)
         meta, text = self._split_content(body, None)
@@ -853,6 +827,7 @@ class Service:
                                               collection, sensitivity, None, meta, text, PROPOSED)
 
     def knowledge_update(self, p: Principal, ko_id: str, body: dict, rid: str, idem: str) -> dict:
+        refuse_reserved_top_level(body, {"base_object_revision"})      # request token, top level only (V2)
         m = self.model()
         item, _ = self.get_visible(m, p, f"keel://knowledge/{ko_id}")
         if item["kind"] != "knowledge":
@@ -861,28 +836,41 @@ class Service:
         base = body.get("base_revision")
         if not isinstance(base, str):
             raise KeelError(400, "invalid_request", "base_revision_required")
-        meta, text = self._split_content({k: v for k, v in body.items() if k != "base_revision"}, item["meta"])
+        base_obj = body.get("base_object_revision")
+        meta, text = self._split_content({k: v for k, v in body.items()
+                                          if k not in ("base_revision", "base_object_revision")}, item["meta"])
         for k in SERVER_CONTROLLED + ("id", "collection"):
             meta.pop(k, None)
         sensitivity = meta.pop("sensitivity", None) or item["sensitivity"]
         g = self.require_grant(m, p, "propose", item["collection"], sensitivity, rid)
+        # A previous acceptance never carries into a new proposal (§3.3).
         merged = {k: v for k, v in item["meta"].items() if k not in SERVER_CONTROLLED + ("id", "collection",
-                  "sensitivity", "accepted_event", "accepted_by")}
+                  "sensitivity", "accepted_event", "accepted_by", "base_binding") and k not in RESERVED_LABEL_KEYS}
         merged.update(meta)
-        stale = base != item["revision"]
+        current_obj = ko_object_revision(item["meta"])
+        stale = base != item["revision"] or (base_obj is not None and base_obj != current_obj)
         return self._write_knowledge_proposal(p, rid, idem, g, new_id("pr"), "knowledge_revision", item["ref"],
                                               item["collection"], sensitivity, base, merged, text,
-                                              "conflicted" if stale else PROPOSED, current_revision=item["revision"])
+                                              "conflicted" if stale else PROPOSED, current_revision=item["revision"],
+                                              base_object_revision=base_obj, current_object_revision=current_obj)
 
     def _write_knowledge_proposal(self, p, rid, idem, g, pr, kind, target_ref, collection, sensitivity, base,
-                                  meta, text, state, current_revision=None) -> dict:
+                                  meta, text, state, current_revision=None, base_object_revision=None,
+                                  current_object_revision=None) -> dict:
         body_bytes = text.encode()
         pmeta = {"id": pr, "kind": kind, "target_ref": target_ref, "collection": collection,
                  "sensitivity": sensitivity, "base_revision": base, "proposed_revision": git_blob_sha(body_bytes),
                  "state": state, "author": p.actors("author"), "author_subject": p.subject, "created": utc_now(),
                  "object_metadata": meta}
+        if kind == "knowledge_revision":
+            # Full version identity of the base (§7.6, N7); a body-only base is not delegable.
+            pmeta["base_object_revision"] = base_object_revision
+            if base_object_revision is None:
+                pmeta["base_binding"] = "body_only"
         if state == "conflicted":
             pmeta["conflict"] = {"current_revision": current_revision, "detected": utc_now()}
+            if current_object_revision is not None:
+                pmeta["conflict"]["current_object_revision"] = current_object_revision
         path = f"proposals/{pr}.md"
         with self.store.write_lock():
             head = self.store.commit({path: join_frontmatter(pmeta, text).encode()},
@@ -893,6 +881,8 @@ class Service:
             ev, _ = self.emit(etype, p, rid, idem=idem, grant_id=g.id, sensitivity=sensitivity,
                               collection=collection, related=[target_ref, pref], target_ref=pref, commit=head)
         rec = self.receipt(ev, [target_ref, pref], "proposed", sha256_hex(stored), rid)
+        rec["versions"] = [{"ref": pref, "revision": pmeta["proposed_revision"],
+                            "object_revision": proposal_object_revision(pmeta)}]
         if state == "conflicted":
             raise KeelError(409, "conflict", "stale_base_revision", _store=True, refs=rec["refs"],
                             event_id=ev["event_id"], current_revision=current_revision,
@@ -901,6 +891,7 @@ class Service:
 
     # ================================================================== propose
     def propose(self, p: Principal, body: dict, rid: str, idem: str) -> dict:
+        refuse_reserved_top_level(body)
         m = self.model()
         target, decision = body.get("target_ref"), body.get("decision")
         if bool(target) == bool(decision):
@@ -920,6 +911,8 @@ class Service:
                          sensitivity=sensitivity, proposed_revision=sha256_hex(canonical_json(decision)))
         elif target.startswith("keel://system/"):
             parse_ref(target)
+            if target.startswith("keel://system/delegation/") or target == "keel://system/delegation":
+                raise KeelError(400, "invalid_request", "delegation_requires_endpoint")    # D1
             collection = body.get("collection")
             if collection is None:
                 active = self.grants_for(m, p, "propose")
@@ -986,7 +979,9 @@ class Service:
                         "target_ref": meta.get("target_ref"), "collection": meta.get("collection"),
                         "base_revision": meta.get("base_revision"), "proposed_revision": meta.get("proposed_revision"),
                         "author": meta.get("author"), "created": meta.get("created"),
-                        "rationale": meta.get("rationale"), "conflict": meta.get("conflict")})
+                        "rationale": meta.get("rationale"), "conflict": meta.get("conflict"),
+                        "automation": self.idx().fallback.get(
+                            f"{meta.get('target_ref')}|{meta.get('proposed_revision') if meta.get('kind') == 'item_acceptance' else proposal_object_revision(meta)}")})
             if isinstance(g, Grant):
                 used.append(g.id)
             listed.append({"ref": item["ref"], "sha256": sha256_hex(m.files[f"proposals/{pid}.md"])})
@@ -995,7 +990,8 @@ class Service:
 
     # ================================================================== accept
     def accept(self, p: Principal, body: dict, rid: str, idem: str) -> dict:
-        self.require_human(p, "accept")
+        if p.principal_type != "human" and (not body.get("delegation_id") or not self.settings.delegated_execution):
+            self.require_human(p, "accept")         # unchanged error without a delegation (and in the rollback build)
         m = self.model()
         target, revision, outcome = body.get("target_ref"), body.get("target_revision"), body.get("outcome")
         if outcome not in OUTCOMES or not isinstance(target, str) or not isinstance(revision, str):
@@ -1003,19 +999,12 @@ class Service:
         item, _ = self.get_visible(m, p, target)
         if item["kind"] == "knowledge":
             raise KeelError(400, "invalid_request", "accept_targets_a_proposal_or_original")
+        # One shared gate for every route (design §7). Handlers consume its Authorization.
+        authz = self.acceptance_gate(m, p, item, body)
         if item["kind"] == "original":
-            self.require_right(m, p, "accept", collection=item["collection"])
             if revision != item["revision"]:
                 raise KeelError(409, "conflict", "revision_mismatch")
-            ev, line = self.emit(OUTCOMES[outcome], p, rid, idem=idem, role="approver",
-                                 sensitivity=item["sensitivity"], collection=item["collection"],
-                                 related=[item["ref"]], target_ref=item["ref"], target_revision=revision,
-                                 reason=body.get("reason"), request=body,
-                                 source_adoption=({"source_ref": item["meta"]["source"].get("source_ref"),
-                                                   "source_version": item["meta"]["source"].get("source_version"),
-                                                   "sha256": item["sha256"]}
-                                                  if m.collections[item["collection"]].get("authoritative_source") != "entity_keel" else None))
-            return self.receipt(ev, [item["ref"]], outcome, self._readback_request(line), rid)
+            return self._accept_original(m, p, item, outcome, body, rid, idem, authz)
         meta = item["meta"]
         if meta["state"] not in UNDECIDED:
             raise KeelError(409, "conflict", "proposal_closed")
@@ -1024,84 +1013,146 @@ class Service:
         handler = {"knowledge_new": self._accept_knowledge, "knowledge_revision": self._accept_knowledge,
                    "system_change": self._accept_system, "item_acceptance": self._accept_item,
                    "decision": self._accept_decision}[meta["kind"]]
-        return handler(m, p, item, outcome, body, rid, idem)
+        return handler(m, p, item, outcome, body, rid, idem, authz)
+
+    @staticmethod
+    def _role(authz: Authorization) -> str:
+        return "approver" if authz.route == "human" else "executor"
+
+    def _accept_receipt(self, ev, refs, outcome, line, rid, acceptance, versions) -> dict:
+        out = self.receipt(ev, refs, outcome, self._readback_request(line), rid)
+        out.update(acceptance=acceptance, versions=versions)
+        return out
+
+    def _accept_original(self, m, p, item, outcome, body, rid, idem, authz: Authorization) -> dict:
+        ids = authz.ids
+        prior = self.acceptance_entry(item)
+        before = {"status": item["status"], **ids["version"]}
+        with self.store.write_lock():
+            ev_id = new_id("ev")
+            fields = self.disposition_fields(m, authz, ids, outcome, ev_id, before)
+            ev, line = self.emit(OUTCOMES[outcome], p, rid, idem=idem, role=self._role(authz), event_id=ev_id,
+                                 sensitivity=item["sensitivity"], collection=item["collection"],
+                                 related=[item["ref"]], target_ref=item["ref"], target_revision=body["target_revision"],
+                                 reason=body.get("reason"), request=body,
+                                 source_adoption=({"source_ref": item["meta"]["source"].get("source_ref"),
+                                                   "source_version": item["meta"]["source"].get("source_version"),
+                                                   "sha256": item["sha256"]}
+                                                  if m.collections[item["collection"]].get("authoritative_source") != "entity_keel" else None),
+                                 **fields)
+            self.emit_fire(p, authz, ids, outcome, ev)
+        return self._accept_receipt(ev, [item["ref"]], outcome, line, rid, fields["acceptance"],
+                                    [{"ref": item["ref"], **ids["version"]}])
 
     @staticmethod
     def _readback_request(line: bytes) -> str:
         return sha256_hex(canonical_json(json.loads(line)["request"]))
 
-    def _close_proposal(self, item: dict, outcome: str, p: Principal, ev_id: str, extra: dict | None = None) -> tuple[str, bytes]:
-        meta = dict(item["meta"], state=outcome, decided_by=p.actor_id, decided_at=utc_now(), decision_event=ev_id,
+    def _close_proposal(self, item: dict, outcome: str, decider: dict, ev_id: str,
+                        extra: dict | None = None) -> tuple[str, bytes]:
+        """`decider` is the executor principal object, never a founder impersonation (N3)."""
+        meta = dict(item["meta"], state=outcome, decided_by=decider, decided_at=utc_now(), decision_event=ev_id,
                     **(extra or {}))
         return f"proposals/{item['id']}.md", join_frontmatter(meta, item["body"]).encode()
 
-    def _conflict(self, m, p, item, body, rid, idem, reason: str, current_revision: str | None):
+    @staticmethod
+    def _executor(p: Principal) -> dict:
+        actor = p.actors("executor")[0]
+        return {k: v for k, v in actor.items() if k != "role"}
+
+    def _conflict(self, m, p, item, body, rid, idem, reason: str, current_revision: str | None,
+                  authz: Authorization | None = None):
         """Acceptance found a stale base: keep the proposal as conflicted and answer 409."""
         ev_id = new_id("ev")
-        path, data = self._close_proposal(item, "conflicted", p, ev_id,
+        decider = authz.executor if authz else self._executor(p)
+        path, data = self._close_proposal(item, "conflicted", decider, ev_id,
                                           {"conflict": {"current_revision": current_revision, "detected": utc_now()}})
         head = self.store.commit({path: data}, f"proposal {item['id']} conflicted\n\nrequest {rid}")
-        ev, _ = self.emit("item_conflicted", p, rid, idem=idem, role="approver", collection=item["collection"],
+        ev, _ = self.emit("item_conflicted", p, rid, idem=idem, role=self._role(authz) if authz else "approver",
+                          collection=item["collection"],
                           sensitivity=item["sensitivity"], related=[item["ref"]], target_ref=item["ref"],
                           request=body, commit=head, reason=reason, decision_event_id=ev_id)
         raise KeelError(409, "conflict", reason, _store=True, refs=[item["ref"]], event_id=ev["event_id"],
                         current_revision=current_revision)
 
-    def _accept_knowledge(self, m, p, item, outcome, body, rid, idem) -> dict:
+    def _accept_knowledge(self, m, p, item, outcome, body, rid, idem, authz: Authorization) -> dict:
         meta = item["meta"]
-        self.require_right(m, p, "accept", collection=meta["collection"])
-        if outcome == "accepted":
-            self.require_editor(m, p, meta["collection"])
+        ids = authz.ids
         target_ref = meta["target_ref"]
         ko_id = parse_ref(target_ref)[1]
         current = m.knowledge_objects().get(ko_id)
+        cur_item = self.resolve(m, target_ref) if current else None
+        prior = self.acceptance_entry(cur_item) if cur_item else None
+        before = {"status": cur_item["status"] if cur_item else None,
+                  "revision": cur_item["revision"] if cur_item else None,
+                  "object_revision": ko_object_revision(current[0]) if current else None}
         with self.store.write_lock():
             if meta["kind"] == "knowledge_revision" and outcome == "accepted":
-                if current is None or current[0]["revision"] != meta["base_revision"]:
+                stale = current is None or current[0]["revision"] != meta["base_revision"] or (
+                    meta.get("base_object_revision") is not None and
+                    ko_object_revision(current[0]) != meta["base_object_revision"])
+                if stale:
                     self._conflict(m, p, item, body, rid, idem, "stale_base_revision",
-                                   current[0]["revision"] if current else None)
+                                   current[0]["revision"] if current else None, authz)
             ev_id = new_id("ev")
-            changes = dict([self._close_proposal(item, outcome, p, ev_id)])
+            fields = self.disposition_fields(m, authz, ids, outcome, ev_id, before)
+            changes = dict([self._close_proposal(item, outcome, authz.executor, ev_id)])
             if outcome == "accepted":
+                obj = {k: v for k, v in (meta.get("object_metadata") or {}).items()
+                       if k not in RESERVED_LABEL_KEYS and k not in ("id", "collection", "sensitivity", "status",
+                                                                     "revision", "base_binding")}
                 ko_meta = {"id": ko_id, "collection": meta["collection"], "sensitivity": meta["sensitivity"],
-                           **meta.get("object_metadata", {}), "status": "accepted",
+                           **obj, "status": "accepted",
                            "revision": meta["proposed_revision"], "accepted_event": ev_id,
-                           "accepted_by": p.actor_id, "accepted_from": item["ref"]}
+                           "accepted_by": authz.executor, "accepted_from": item["ref"],
+                           # server cache of the derived labels (§8.1); the integrity check compares the two
+                           "acceptance": fields["acceptance"], "reversal": None, "automation": None,
+                           "trust": self.trust_after(ids, outcome, authz.route, ev_id,
+                                                     prior.get("trust") if prior else None)}
                 changes[f"knowledge/{ko_id}.md"] = join_frontmatter(ko_meta, item["body"]).encode()
             head = self.store.commit(changes, f"{outcome} {item['id']} -> {target_ref}\n\nrequest {rid}")
-            ev, line = self._emit_with_id(ev_id, OUTCOMES[outcome], p, rid, idem=idem, role="approver",
+            ev, line = self._emit_with_id(ev_id, OUTCOMES[outcome], p, rid, idem=idem, role=self._role(authz),
                                           collection=meta["collection"], sensitivity=meta["sensitivity"],
                                           related=[target_ref, item["ref"]], target_ref=target_ref,
                                           proposal_ref=item["ref"], target_revision=meta["proposed_revision"],
-                                          reason=body.get("reason"), request=body, commit=head)
-        return self.receipt(ev, [target_ref, item["ref"]], outcome, self._readback_request(line), rid)
+                                          reason=body.get("reason"), request=body, commit=head, **fields)
+            self.emit_fire(p, authz, ids, outcome, ev)
+        return self._accept_receipt(ev, [target_ref, item["ref"]], outcome, line, rid, fields["acceptance"],
+                                    [{"ref": target_ref, **ids["version"]}])
 
     def _emit_with_id(self, ev_id: str, *args, **kwargs) -> tuple[dict, bytes]:
         """Acceptance names its event in the commit, so the id is minted before the event is written."""
         return self.emit(*args, event_id=ev_id, **kwargs)
 
-    def _accept_item(self, m, p, item, outcome, body, rid, idem) -> dict:
+    def _accept_item(self, m, p, item, outcome, body, rid, idem, authz: Authorization) -> dict:
         meta = item["meta"]
-        self.require_right(m, p, "accept", collection=meta["collection"])
+        ids = authz.ids
+        canonical = ids.get("canonical_item")
+        before = {"status": canonical["status"] if canonical else None, **ids["version"]}
         with self.store.write_lock():
             ev_id = new_id("ev")
-            path, data = self._close_proposal(item, outcome, p, ev_id)
+            fields = self.disposition_fields(m, authz, ids, outcome, ev_id, before) if canonical else {}
+            path, data = self._close_proposal(item, outcome, authz.executor, ev_id)
             head = self.store.commit({path: data}, f"{outcome} {item['id']}\n\nrequest {rid}")
-            ev, line = self._emit_with_id(ev_id, OUTCOMES[outcome], p, rid, idem=idem, role="approver",
+            ev, line = self._emit_with_id(ev_id, OUTCOMES[outcome], p, rid, idem=idem, role=self._role(authz),
                                           collection=meta["collection"], sensitivity=meta["sensitivity"],
                                           related=[meta["target_ref"], item["ref"]], target_ref=meta["target_ref"],
                                           target_revision=meta["proposed_revision"], proposal_ref=item["ref"],
-                                          reason=body.get("reason"), request=body, commit=head)
-        return self.receipt(ev, [meta["target_ref"], item["ref"]], outcome, self._readback_request(line), rid)
+                                          reason=body.get("reason"), request=body, commit=head, **fields)
+            if canonical:
+                self.emit_fire(p, authz, ids, outcome, ev)
+        return self._accept_receipt(ev, [meta["target_ref"], item["ref"]], outcome, line, rid,
+                                    fields.get("acceptance"),
+                                    [{"ref": meta["target_ref"], **ids["version"]}])
 
-    def _accept_decision(self, m, p, item, outcome, body, rid, idem) -> dict:
+    def _accept_decision(self, m, p, item, outcome, body, rid, idem, authz: Authorization) -> dict:
+        if authz.route != "human":
+            raise KeelError(422, "governance_requires_human", "accept_refused_for_agent_runtime")
         meta = item["meta"]
-        self.require_right(m, p, "accept", collection=meta["collection"],
-                           decision_type=meta["decision"]["decision_type"])
         etype = {"accepted": "decision_approved", "rejected": "decision_rejected"}.get(outcome, OUTCOMES[outcome])
         with self.store.write_lock():
             ev_id = new_id("ev")
-            path, data = self._close_proposal(item, outcome, p, ev_id)
+            path, data = self._close_proposal(item, outcome, authz.executor, ev_id)
             head = self.store.commit({path: data}, f"decision {item['id']} {outcome}\n\nrequest {rid}")
             ev, line = self._emit_with_id(ev_id, etype, p, rid, idem=idem, role="approver",
                                           collection=meta["collection"], sensitivity=meta["sensitivity"],
@@ -1110,12 +1161,12 @@ class Service:
                                           reason=body.get("reason"), request=body, commit=head)
         return self.receipt(ev, [item["ref"]], outcome, self._readback_request(line), rid)
 
-    def _accept_system(self, m, p, item, outcome, body, rid, idem) -> dict:
+    def _accept_system(self, m, p, item, outcome, body, rid, idem, authz: Authorization) -> dict:
+        if authz.route != "human":
+            raise KeelError(422, "governance_requires_human", "accept_refused_for_agent_runtime")
         meta = item["meta"]
         sys_id = meta["target_ref"].removeprefix("keel://system/")
         kind, _, ident = sys_id.partition("/")
-        is_grant = kind == "grant"
-        self.require_right(m, p, "grant_issue" if is_grant else "system")
         path = meta["system_path"]
         new = item["body"].encode()
         changes: dict[str, bytes | None] = {}
@@ -1125,22 +1176,30 @@ class Service:
             if (git_blob_sha(current) if current is not None else None) != meta.get("base_revision"):
                 with self.store.write_lock():
                     self._conflict(m, p, item, body, rid, idem, "stale_base_revision",
-                                   git_blob_sha(current) if current is not None else None)
+                                   git_blob_sha(current) if current is not None else None, authz)
             changes[path] = new
             if not path.endswith(".md"):
                 content = safe_yaml(new)
                 self._validate_system_change(m, p, sys_id, kind, ident, content, changes, extra_events, meta.get("author_subject"))
             trial = dict(m.files, **{k: v for k, v in changes.items() if v is not None})
             try:
-                SystemModel(trial)
+                trial_model = SystemModel(trial)
             except Exception as exc:
                 raise KeelError(422, "refused_by_policy", "system_definition_invalid") from exc
+            if sys_id in ("classification", "collections") or kind == "agent":
+                # Impact-lowering policy changes need two distinct current founders (design §5.3, N1, D11).
+                proposer = meta.get("author_subject")
+                if impact_lowering(m, trial_model) and not (
+                        proposer != p.actor_id and all(m.is_human(a) and a in m.governance_layer
+                                                       for a in (proposer, p.actor_id))):
+                    raise KeelError(422, "refused_by_policy", "impact_downgrade_requires_two_founders")
+            self._reconcile_delegations(m, trial_model, changes, extra_events)
         etype = {"agent": "agent_definition_updated", "grant": "access_changed"}.get(kind, "decision_approved")
         if outcome != "accepted":
             etype = OUTCOMES[outcome]
         with self.store.write_lock():
             ev_id = new_id("ev")
-            ppath, pdata = self._close_proposal(item, outcome, p, ev_id)
+            ppath, pdata = self._close_proposal(item, outcome, authz.executor, ev_id)
             changes[ppath] = pdata
             head = self.store.commit(changes, f"system change {sys_id} {outcome} ({item['id']})\n\nrequest {rid}")
             ev, line = self._emit_with_id(ev_id, etype, p, rid, idem=idem, role="approver", related=[meta["target_ref"],
@@ -1171,6 +1230,8 @@ class Service:
         elif kind == "agent":
             if content.get("id") != ident:
                 raise KeelError(400, "invalid_request", "agent_id_mismatch")
+            if content.get("category") in ("organization_agent", "founder_agent") and not content.get("owner"):
+                raise KeelError(422, "refused_by_policy", "agent_owner_required")      # design §3.4
             unknown = [x for x in content.get("processors", []) if x not in m.processors]
             if unknown:
                 raise KeelError(422, "refused_by_policy", "processor_not_permitted")
@@ -1299,13 +1360,17 @@ class Service:
             to_utc(_iso(g.expires_at))
         self._check_grant_within_issuer(m, p, g)
         gref = ref("system", f"grant/{gid}")
+        changes = {f"system/grants/{gid}.yaml": yaml.safe_dump(record, sort_keys=False).encode()}
+        extra_events: list[tuple[str, dict]] = []
+        self._reconcile_delegations(m, SystemModel(dict(m.files, **changes)), changes, extra_events)
         with self.store.write_lock():
-            head = self.store.commit({f"system/grants/{gid}.yaml": yaml.safe_dump(record, sort_keys=False).encode()},
-                                     f"grant {gid} issued to {actor}\n\nrequest {rid}")
+            head = self.store.commit(changes, f"grant {gid} issued to {actor}\n\nrequest {rid}")
             ev, line = self.emit("grant_issued", p, rid, idem=idem, role="issuer", related=[gref], target_ref=gref,
                                  request=body, commit=head)
             self.emit("access_changed", p, rid, role="issuer", related=[gref], target_ref=gref, change="grant_issued",
                       cause_event_id=ev["event_id"])
+            for et, fields in extra_events:
+                self.emit(et, p, rid, role="issuer", commit=head, **fields)
         return self.receipt(ev, [gref], "issued", self._readback_request(line), rid)
 
     def grant_revoke(self, p: Principal, gid: str, rid: str, idem: str) -> dict:
@@ -1319,13 +1384,17 @@ class Service:
             raise KeelError(409, "conflict", "already_revoked")
         record = dict(g.raw, state="revoked", revoked_at=utc_now(), revoked_by=p.actor_id)
         gref = ref("system", f"grant/{gid}")
+        changes = {f"system/grants/{gid}.yaml": yaml.safe_dump(record, sort_keys=False).encode()}
+        extra_events: list[tuple[str, dict]] = []
+        self._reconcile_delegations(m, SystemModel(dict(m.files, **changes)), changes, extra_events)
         with self.store.write_lock():
-            head = self.store.commit({f"system/grants/{gid}.yaml": yaml.safe_dump(record, sort_keys=False).encode()},
-                                     f"grant {gid} revoked\n\nrequest {rid}")
+            head = self.store.commit(changes, f"grant {gid} revoked\n\nrequest {rid}")
             ev, line = self.emit("grant_revoked", p, rid, idem=idem, role="revoker", related=[gref], target_ref=gref,
                                  request={"grant_id": gid}, commit=head)
             self.emit("access_changed", p, rid, role="revoker", related=[gref], target_ref=gref,
                       change="grant_revoked", cause_event_id=ev["event_id"])
+            for et, fields in extra_events:
+                self.emit(et, p, rid, role="revoker", commit=head, **fields)
         return self.receipt(ev, [gref], "revoked", self._readback_request(line), rid)
 
     # ================================================================== credentials
@@ -1502,7 +1571,8 @@ class Service:
         return {"keel_version": KEEL_VERSION, "api_versions": API_VERSIONS,
                 "export_format_version": EXPORT_FORMAT_VERSION,
                 "functions": ["ingest", "retrieve", "items", "knowledge", "propose", "proposals", "accept", "events",
-                              "grants", "credentials", "enrollments", "exports", "intake-packages"],
+                              "grants", "credentials", "enrollments", "exports", "intake-packages", "delegations",
+                              "reversals", "automation"],
                 "endpoints": {"whoami": "/v1/whoami", "status": "/v1/status", "ingest": "/v1/ingest",
                               "retrieve": "/v1/retrieve", "items": "/v1/items", "knowledge": "/v1/knowledge",
                               "propose": "/v1/propose", "proposals": "/v1/proposals", "accept": "/v1/accept",
@@ -1510,7 +1580,10 @@ class Service:
                               "enrollments": "/v1/enrollments",
                               "enrollment_approve": "/v1/enrollments/{id}/approve",
                               "enrollment_redeem": "/v1/enrollments/{id}/redeem",
-                              "exports": "/v1/exports", "intake_packages": "/v1/intake-packages"}}
+                              "exports": "/v1/exports", "intake_packages": "/v1/intake-packages",
+                              "delegations": "/v1/delegations", "reversals": "/v1/reversals",
+                              "automation_feed": "/v1/automation/feed",
+                              "automation_summaries": "/v1/automation/summaries/{date}"}}
 
     def whoami(self, p: Principal) -> dict:
         m = self.model()
@@ -1534,6 +1607,7 @@ class Service:
             "audit": human and bool(m.rights_of(p.actor_id, "audit")),
             "integrity_checks": False, "exports": human and bool(m.rights_of(p.actor_id, "export")),
             "enrichment": False, "channel_agent": False,
+            "standing_authority": human and p.actor_id in m.governance_layer,
         }
         implemented = {f: f not in ("enrichment", "channel_agent") for f in FUNCTIONS}
         now = time.time()
@@ -1541,7 +1615,8 @@ class Service:
         for f in FUNCTIONS:
             h = health.get(f)
             if h is None:
-                healthy = "unknown" if implemented[f] and f in ("retrieval", "audit", "integrity_checks") else (
+                healthy = "unknown" if implemented[f] and f in ("retrieval", "audit", "integrity_checks",
+                                                                "standing_authority") else (
                     True if implemented[f] else "unknown")
                 checked = None
             else:

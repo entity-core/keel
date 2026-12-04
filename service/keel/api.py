@@ -205,6 +205,70 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return write(request, p, f"DELETE /v1/credentials/{credential_id}", idempotency_key, None,
                      lambda: service.credential_revoke(p, credential_id, rid, idempotency_key))
 
+    # ---------------------------------------------------------------- Phase A: scoped delegations (design §6, §10, §11)
+    @app.post("/v1/delegations/preview")
+    def delegation_preview(request: Request, body: dict[str, Any] = Body(...), p: Principal = Depends(principal)):
+        return service.delegation_preview(p, body, request.state.rid)       # read-only; no Idempotency-Key
+
+    @app.post("/v1/delegations")
+    def delegation_create(request: Request, body: dict[str, Any] = Body(...), p: Principal = Depends(principal),
+                          idempotency_key: str | None = Header(default=None)):
+        rid = request.state.rid
+        return write(request, p, "POST /v1/delegations", idempotency_key, body,
+                     lambda: service.delegation_create(p, body, rid, idempotency_key))
+
+    @app.get("/v1/delegations")
+    def delegation_list(request: Request, p: Principal = Depends(principal)):
+        return service.delegation_list(p, request.state.rid)
+
+    @app.get("/v1/delegations/{did}")
+    def delegation_get(request: Request, did: str, p: Principal = Depends(principal)):
+        return service.delegation_get(p, did, request.state.rid)
+
+    @app.post("/v1/delegations/{did}/confirm")
+    def delegation_confirm(request: Request, did: str, body: dict[str, Any] = Body(...),
+                           p: Principal = Depends(principal), idempotency_key: str | None = Header(default=None)):
+        rid = request.state.rid
+        return write(request, p, f"POST /v1/delegations/{did}/confirm", idempotency_key, body,
+                     lambda: service.delegation_confirm(p, did, body, rid, idempotency_key))
+
+    @app.post("/v1/delegations/{did}/renew/preview")
+    def delegation_renew_preview(request: Request, did: str, body: dict[str, Any] = Body(...),
+                                 p: Principal = Depends(principal)):
+        return service.delegation_renew_preview(p, did, body, request.state.rid)
+
+    @app.post("/v1/delegations/{did}/renew")
+    def delegation_renew(request: Request, did: str, body: dict[str, Any] = Body(...),
+                         p: Principal = Depends(principal), idempotency_key: str | None = Header(default=None)):
+        rid = request.state.rid
+        return write(request, p, f"POST /v1/delegations/{did}/renew", idempotency_key, body,
+                     lambda: service.delegation_renew(p, did, body, rid, idempotency_key))
+
+    @app.delete("/v1/delegations/{did}")
+    def delegation_end(request: Request, did: str, p: Principal = Depends(principal),
+                       idempotency_key: str | None = Header(default=None)):
+        rid = request.state.rid
+        return write(request, p, f"DELETE /v1/delegations/{did}", idempotency_key, None,
+                     lambda: service.delegation_end(p, did, rid, idempotency_key))
+
+    @app.post("/v1/reversals")
+    def reversal(request: Request, body: dict[str, Any] = Body(...), p: Principal = Depends(principal),
+                 idempotency_key: str | None = Header(default=None)):
+        rid = request.state.rid
+        return write(request, p, "POST /v1/reversals", idempotency_key, body,
+                     lambda: service.reversal(p, body, rid, idempotency_key))
+
+    @app.get("/v1/automation/feed")
+    def automation_feed(request: Request, p: Principal = Depends(principal), after: str | None = None,
+                        limit: int = Query(100, ge=1, le=1000)):
+        from .automation import automation_feed as feed
+        return feed(service, p, after, limit, request.state.rid)
+
+    @app.get("/v1/automation/summaries/{day}")
+    def automation_summary(request: Request, day: str, p: Principal = Depends(principal)):
+        from .automation import automation_summary as summary
+        return summary(service, p, day, request.state.rid)
+
     @app.post("/v1/exports")
     def export(request: Request, body: dict[str, Any] = Body(...), p: Principal = Depends(principal),
                idempotency_key: str | None = Header(default=None)):
@@ -245,7 +309,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             for path, methods in schema["paths"].items():
                 for method, operation in methods.items():
                     if "requestBody" in operation and not path.endswith("/redeem"):
-                        model = REQUEST_SCHEMAS.get(method.upper() + " " + path, RequestInput)
+                        from .validation import DELEGATION_SCHEMAS, delegation_endpoint
+                        named = delegation_endpoint(method.upper() + " " + path)
+                        model = DELEGATION_SCHEMAS[named] if named else \
+                            REQUEST_SCHEMAS.get(method.upper() + " " + path, RequestInput)
+                        components.setdefault(model.__name__, model.model_json_schema(
+                            ref_template="#/components/schemas/{model}"))
                         operation["requestBody"]["content"]["application/json"]["schema"] = {"$ref": "#/components/schemas/" + model.__name__}
             app.openapi_schema = schema
         return app.openapi_schema

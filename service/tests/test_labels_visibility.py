@@ -51,7 +51,8 @@ def test_open_revision_never_replaces_accepted_content(keel):
     item = keel.accepted_knowledge("The mascot is a heron.\n")
     assert item["status"] == "accepted" and "origin_class" not in item
     assert item["provenance"]["submitted_by"][0]["actor_id"] == "act_founder_a"
-    assert item["provenance"]["accepted_by"] == "act_founder_b"
+    # Phase A (design §8.3, N3): provenance.accepted_by is the executor principal object.
+    assert item["provenance"]["accepted_by"] == {"principal_type": "human", "actor_id": "act_founder_b"}
     r = keel.put(f"/v1/knowledge/{item['id']}", keel.agent,
                  {"base_revision": item["revision"], "content": "The mascot is a heron and a crane.\n"})
     assert r.status_code == 200, r.text

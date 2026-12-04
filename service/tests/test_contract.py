@@ -253,7 +253,10 @@ def test_context_receipts_for_retrieve_and_get(keel):
     g = keel.get(f"/v1/items/{item['id']}", keel.agent).json()
     cr2 = {a["audit_id"]: a for a in keel.audit_records()}[g["context_receipt_id"]]
     assert cr2["record_type"] == "context_receipt" and cr2["operation"] == "items.get"
-    assert cr2["returned"] == [{"ref": item["ref"], "sha256": sha256_hex(b"The launch codename is amberfinch.\n")}]
+    # Phase A (design §8.3): context receipts add object_revision, status, route and self_accepted, still content-free.
+    assert [{k: r[k] for k in ("ref", "sha256")} for r in cr2["returned"]] == [
+        {"ref": item["ref"], "sha256": sha256_hex(b"The launch codename is amberfinch.\n")}]
+    assert cr2["returned"][0]["route"] == "human" and cr2["returned"][0]["object_revision"] == g["object_revision"]
 
 
 def test_invisible_item_is_404(keel):
