@@ -36,9 +36,11 @@ RA's guarantees, plus what is deferred. Section numbers refer to the RA.
    metadata record `originals/meta/<id>.json` per received item (collection, sensitivity, source, media
    type, times, origin). Identical bytes ingested twice under different keys are two items sharing one blob.
 9. **Ids.** Opaque, prefix + 80 random bits (`or_`, `ko_`, `pr_`, `ev_`, `au_`, `gr_`, `cr_`, `rt_`, `ex_`,
-   `ent_`). Founding-decision grants may carry their own ids. `keel://system/…` refs use logical ids
-   (`keel://system/roles`, `keel://system/grant/<id>`, `keel://system/agent/<id>`,
-   `keel://system/actor/<id>`, `keel://system/checks/grounding`), never paths.
+   `ent_`, and `dl_` for delegation records, always server-minted). Founding-decision grants may carry their
+   own ids. `keel://system/…` refs use logical ids (`keel://system/roles`, `keel://system/grant/<id>`,
+   `keel://system/agent/<id>`, `keel://system/actor/<id>`, `keel://system/delegation/<id>`,
+   `keel://system/checks/grounding`), never paths. Delegation records are stored at
+   `repo/system/delegations/dl_*.yaml` (`SYSTEM_DIRS` `"delegation"`).
 10. **Proposals** live in the Knowledge zone (`keel://knowledge/pr_…`) as `repo/proposals/<id>.md`:
     YAML frontmatter (kind, target, base and proposed revision, author, state) plus the proposed body.
     New proposals are stored with state `proposed` (the receipt word); proposals stored earlier as `open` are
@@ -46,6 +48,13 @@ RA's guarantees, plus what is deferred. Section numbers refer to the RA.
 11. **Derived.** `derived/status-index.json` (status of originals, rebuilt from acceptance events),
     `derived/health.json` (check results feeding `/v1/status`) and `derived/exports/<id>/` (export bundles).
     The retrieval index is built in memory per request; with v0 volumes this is cheap and always consistent.
+    Phase A generalizes the status index to `derived/acceptance-index.json` (status, route and trust of
+    originals and knowledge objects; `status_index()` keeps its signature) and adds
+    `derived/proposal-index.json`, `authority-index.json`, `fire-index.json`, `fallback-index.json`,
+    `override-registry.json`, `disclosure-index.json` and `reference-index.json`, all incremental by head and
+    rebuildable from authenticated logs alone, plus the daily automation report
+    `derived/automation/summary-YYYY-MM-DD.json` (format `keel-automation-summary/1`). Effect-budget counters
+    are in memory and rebuilt from `delegation_applied` events at start.
 12. **Secrets store** is plain JSON under `secrets/` (mode 0700/0600): `credentials.json` (hashes only),
     `idempotency.json`, own-commit list, trusted head, `bootstrap.done`, signer allow-list.
 
@@ -72,6 +81,13 @@ RA's guarantees, plus what is deferred. Section numbers refer to the RA.
     `credentials` → `grant_issue`; `exports` → `export` over each scoped collection, and a full export or
     any export with audit records also needs `audit`; System-zone changes → `system` (grant files →
     `grant_issue`). Collection `editing_authority` is enforced for drafting and acceptance; external sources remain reference-only.
+    **Delegation rights (Phase A, C8).** Creating or confirming a delegation requires a human governance
+    member with `grant_issue` (owner decision D1, "the same as for grant issuing"), `accept` over every
+    scoped collection, read coverage at `max_sensitivity` and editing authority for knowledge kinds. A new
+    kind `delegate_own_agent`, with a new scope key `max_impact` (`normal` | `high`), is required when the
+    delegate's recorded owner is the creator or confirmer (D2). Because it is in `DECISION_RIGHT_KINDS`, the
+    self-decision-right expansion check prevents granting it to oneself in a multi-member layer. Delegated
+    authority never qualifies anyone to create or confirm.
 18. **"A grant never exceeds the issuer's rights"** is checked as: one usable grant of the issuer must cover the
     new grant's data classes, operations, `max_sensitivity` and expiry. A union across several issuer grants
     is not used, because it could create combinations the issuer never held.
@@ -83,7 +99,10 @@ RA's guarantees, plus what is deferred. Section numbers refer to the RA.
     than one member.
 20. **Governance from agent runtimes** (`accept`, `grants`, `credentials`, `exports`) returns `422
     governance_requires_human` (RA §5.7 names 422 for this case). A human without the matching right gets
-    `403 decision_right_missing`.
+    `403 decision_right_missing`. **Exception (Phase A):** an agent runtime may call `accept` with outcome
+    `accepted` or `deferred` and a `delegation_id` naming an active delegation for its own agent definition
+    (RA §4.1, §4.5). Without `delegation_id` the error stays exactly as above. Delegation preview, create,
+    confirm, renew, end and reversal from agent runtimes return `422 governance_requires_human`.
 21. **Founding grants** are approved collectively by the founding decision, which must be approved by the whole
     governance layer; so a founder's own grant at bootstrap is not a self-grant.
 22. **Material agent changes.** Accepting a changed agent definition whose `data_classes`, `processors`,
@@ -108,6 +127,8 @@ RA's guarantees, plus what is deferred. Section numbers refer to the RA.
     form); for `knowledge` POST/PUT, over the stored body (the `content` below any frontmatter); for intake
     packages, over the stored package bytes; for every other write, over the RFC 8785 form of the request body,
     which the service stores in the primary event (`request` or `payload`) and reads back from the log line.
+    The new Phase A writes (delegation create, confirm, renew and end, and reversals) use the same rule:
+    readback is over the RFC 8785 form of the request.
 27. **Knowledge writes.** `POST /v1/knowledge` and `PUT` create proposals; nothing enters `knowledge/` until
     `accept`. `content` is the body; optional frontmatter in `content` or a `metadata` object supplies
     client fields (title, summary, related_sources, …). `status`, `revision`, `authority` (and on PUT, `id`
@@ -116,12 +137,29 @@ RA's guarantees, plus what is deferred. Section numbers refer to the RA.
 28. **Stale base.** On `PUT` the proposal is stored with `state: conflicted` and a `conflict` block, an
     `item_conflicted` event is written, and `409 stale_base_revision` returns the proposal ref. On `accept`
     of a revision whose base has since moved, the proposal becomes `conflicted` and `accept` returns `409`.
+    **Full base (Phase A).** `object_revision` = SHA-256 of the canonical JSON of body blob SHA, collection,
+    sensitivity and client frontmatter, so a metadata-only change also moves the base. `PUT` accepts
+    `base_object_revision` as a top-level request token; a mismatch with the current `object_revision` is a
+    conflict exactly as above. With only the legacy `base_revision`, the proposal is stored with
+    `base_object_revision: null` and `base_binding: body_only`: humans may still accept it, delegates may not
+    (`full_base_revision_required`). At acceptance a stale base is a body mismatch or, when given, an
+    `object_revision` mismatch.
 29. **Accept targets** a proposal (`keel://knowledge/pr_…`) or an original; `target_revision` must equal the
     proposal's `proposed_revision` (or the original's SHA-256), so a human accepts exactly what they reviewed.
     Accepting a knowledge object directly is a `400` (accept its proposal). Outcomes map to
     `item_accepted|rejected|deferred|conflicted`; decisions to `decision_approved|decision_rejected`; System
     changes to `agent_definition_updated`, `access_changed` (+ `grant_issued`) or `decision_approved`.
     `deferred` proposals stay acceptable; accepted, rejected and conflicted ones are closed.
+    **Shared gate (Phase A).** `accept()` calls one `acceptance_gate` for every route; it returns an
+    `Authorization` (`route` `human` | `delegation`, `executor`, `authorizers`, `record`, `evidence`). The
+    right checks formerly in the handlers move into the gate's human route; handlers consume `authz` and no
+    longer call `require_right`/`require_editor` themselves. `decided_by` and `accepted_by` are written as a
+    principal object (`authz.executor`); a legacy string is read as `{principal_type: human, actor_id}`. No
+    `Principal` is ever constructed for a founder. `AcceptRequest` gains `delegation_id` and
+    `sensitivity_change`: a human acceptance that lowers sensitivity (a revision below the current object, or
+    new knowledge or an original below the collection default) needs `sensitivity_change: {from, to}`
+    matching exactly, otherwise `409 sensitivity_lowering_requires_explicit_approval`; delegates are refused
+    (`sensitivity_lowering_requires_human`).
 30. **`propose`** takes exactly one of `target_ref` (an item, or `keel://system/<id>` with `content`) or
     `decision` (`decision_type` required, plus `collection` for visibility). `keel.yaml` and the founding
     decision are not proposable. System proposals require active scoped read grants; authorized human governance diagnostics
@@ -151,6 +189,18 @@ RA's guarantees, plus what is deferred. Section numbers refer to the RA.
     `source_refs` is `[]`. For knowledge, `provenance.received_time` is the accepted proposal's `created`.
     The service produces `proposed`, `accepted`, `rejected`, `deferred` and `conflicted`; spec §20.2
     `reviewed`, `superseded`, `stale` and `disputed` are not produced yet.
+    **Labels and trust (Phase A).** Every status surface (`labels()`, items get/list, `retrieve`,
+    `list_proposals`, receipts, context receipts, events, exports, grounding detail, MCP descriptions) adds
+    `acceptance` (status, route, event, version, executor `accepted_by`, `accepted_via`, `submitted_by`,
+    `self_accepted`, `review_relation`, `second_review`, history), `reversal`, `automation` and `trust`,
+    derived from authenticated events and cached in knowledge frontmatter in the same commit.
+    `provenance.accepted_by` becomes the principal object. This supersedes "knowledge is `internal`" in item
+    32: `trust.origin` is `internal` only when the latest `accepted` disposition of that exact
+    `object_revision` came through `route: human`; all delegation-accepted knowledge, self-accepted or not,
+    stays `external_untrusted`. Rejection, deferral and reversal never promote trust; restoring a revision
+    by reversal restores its own trust. Legacy objects whose current revision has a human `item_accepted`
+    stay `internal`. `review_relation` confers no trust and no authority. `origin` in client metadata stays
+    data.
 32b. **Bounded proposal work** (security review S1). Proposal visibility is decided from the frontmatter
     alone; a body is read and hashed only after the caller's grants make it visible. Retrieval keeps the
     newest `RETRIEVE_PROPOSAL_CAP = 200` visible proposals (by `created`) and indexes only the first
@@ -169,7 +219,9 @@ RA's guarantees, plus what is deferred. Section numbers refer to the RA.
     through `SystemModel.proposals()` and are unchanged.
 33. **Context receipts** (audit `context_receipt`) are written for `retrieve`, `GET /v1/items/{ref}`,
     `GET /v1/items` (metadata only), `GET /v1/proposals` and exports: recipient, grant ids, purpose,
-    operation, returned refs with SHA-256, transformations. No content.
+    operation, returned refs with SHA-256, transformations. No content. Phase A: `returned` entries are
+    `{ref, sha256, object_revision, status, route, self_accepted}`, still content-free; reads of the
+    automation feed and summaries also write a context receipt.
 34. **Blocking.** A failed server-side grounding check marks `retrieval` unhealthy; agent runtimes then receive
     `503 keel_blocked` from `retrieve`, which the MCP adapter passes on as `keel_blocked`. Humans still
     retrieve. A grounding file with no questions is reported as `passed: null` / health `unknown` and does
@@ -196,6 +248,16 @@ RA's guarantees, plus what is deferred. Section numbers refer to the RA.
     producing request; `REBUILD.md` the rebuild instructions. Never secrets, credential hashes or the
     idempotency index. The receipt's `readback_sha256` is over the request (rule 26); the manifest hash is
     returned as `manifest_sha256`.
+    **Export provenance (Phase A).** Full exports carry `system/delegations/` with history inside
+    `repo.bundle`. Scoped exports add the projection keys `acceptance`, `automation`, `removed`, `restored`,
+    `override_keys`, `target_event_ids`, `reversion_scope`, `replacement_event_id` and `sensitivity_lowered`,
+    drop `downstream`, and write for each delegation referenced by an in-scope disposition event a
+    provenance-only `provenance/standing-authority/<id>.yaml` **outside `repo/`** (id, form, generation,
+    `record_sha256`, impact, scope restricted to in-scope collections plus `other_collections: n`, counted
+    confirmers, state history), so reconstruction never loads it as a System definition. `REBUILD.md` states
+    that `provenance/` confers no authority; the manifest counts add `standing_authority_records`; export
+    context receipts add `acceptance_provenance_v1`. `compare()` also checks `acceptance` and `trust` labels,
+    and for a full restore every record's `record_sha256`, generation and state.
 39. **Export check** (`keel check export [--scope …]`) builds a bundle in a temp dir, verifies checksums,
     reconstructs a clean instance (clone the bundle, or commit the scoped files), and compares knowledge ids,
     revisions and bodies, original ids and hashes, event counts, the reconstructed chains (full), and the
@@ -218,11 +280,20 @@ RA's guarantees, plus what is deferred. Section numbers refer to the RA.
 43. **Break-glass.** `keel admin revoke-credential` and `keel admin issue-credential` (humans only) require
     `--operator` and `--reason` and are recorded as `incident_recorded` (`incident_type: break_glass`) plus
     the matching `access_changed` event.
+43a. **Automation check (Phase A).** `keel check automation [--date YYYY-MM-DD]` is a new `keel check`
+    choice and part of `all`. It runs under the write lock in a journaled transaction (key
+    `automation:<date>`, recovered like `idempotent()`), is repeat-safe (`secrets/automation-runs.json` maps
+    date to summary SHA-256; the window is fixed `[date-1 00:00Z, date 00:00Z)`), reconciles expiry,
+    suspension and stale pending renewals, writes the summary with `automation_summary_produced`, and sets
+    `standing_authority` health. `deploy/keel-check.service` runs, in order: `keel check automation`, then
+    `keel admin anchor-chains`, then `keel check all` (whose automation step is then a repeat-safe no-op), so
+    reconciliation precedes anchoring. A time-overdue persisted state is only the storage-check warning
+    `standing_authority_overdue`, never a failure.
 
 ## Deferred (not in v0)
 
 - Short-lived tokens from device credentials, scheduled rotation, mutual TLS, hardware-bound human keys.
-- Standing rules (the minimum Keel has none), withheld-item lists, item-level `authority` blocks.
+- Standing rules: Phase B. Withheld-item lists, item-level `authority` blocks.
 - A dedicated authority-transfer endpoint; the validated `collections` proposal/acceptance flow implements
   version-bound transfer decisions and transition events.
 - Agent-side grounding and client-conformance checks (they run in consumer environments); scheduled runs.
@@ -389,3 +460,81 @@ SCALE 1000: retrieve=0.327018s list=0.285169s
 The warnings are explicit unsigned-development fixtures and the intentional duplicate ZIP fixture.
 All 37 setup-audit regression cases passed, along with the 134 existing cases. Read-only
 `git --no-optional-locks diff --check` passed. The owner will commit the eight changed working-tree files.
+
+## Phase A: scoped delegations
+
+Design v3.1, 2026-12-04 ("Keel part 2, Phase A: scoped delegations"). Phase A lets a founder authorize a
+named organization agent, or the founder's own Prifina agent, to `accept` or `defer` submissions within
+explicit collections, item kinds and a maximum sensitivity, until an end date (RA §4.5). It is triggered by
+owner decision. Standing rules are Phase B and are not built. Items 9, 11, 17, 20, 26, 28, 29, 32a, 33, 38
+and 43a above carry the Phase A additions. The table lists every Phase A choice that has no master source,
+with the tests that cover it. All tests are in `tests/test_delegations_phase_a.py`.
+
+| ID | Choice | Tests |
+| --- | --- | --- |
+| C1 | `form` field and shared record layout (`definition`, `confidence`, `server`). Directory `system/delegations/`, prefix `dl_`, ref `keel://system/delegation/<id>`. | `test_delegation_create_requires_preview_candidate_sha256`, `test_delegation_via_propose_refused`, `test_hand_edited_record_confers_nothing_and_raises_incident`, `test_full_restore_preserves_records_generations_labels_trust` |
+| C2 | `confidence: {match: exact, fallback: proposal}` as a fixed, non-editable block. | `test_confidence_block_fixed_and_visible` |
+| C3 | `security_class` attribute (data class and collection) with values `ordinary`, `foundation`, `board`. Union (most restrictive) inheritance. Unknown or missing means high. Writes of unknown values are refused. | `test_impact_by_security_class_not_collection_id`, `test_collection_override_cannot_remove_data_class_restriction`, `test_unknown_or_missing_security_class_is_high` |
+| C4 | `high_impact_from` classification attribute, default `confidential`. Unknown level means everything high. | `test_sensitivity_rank_threshold_custom_ladder_and_missing_threshold` |
+| C5 | A collection whose `default_sensitivity` is at or above the threshold is high impact. | `test_collection_default_confidential_makes_scope_high` |
+| C6 | Downgrade protection: distinct proposer and accepter, both governance members. Impossible with one member. The lowering test runs over (collection, level) pairs. | `test_impact_downgrade_requires_distinct_proposer_and_accepter`, `test_impact_downgrade_impossible_in_single_member_layer` |
+| C7 | Agent attributes `category` (`organization_agent`, `founder_agent`, `personal_agent`), `affiliation`, `automation_summary_recipient`. `owner` is required for eligibility. "Own agent" means recorded owner. | `test_personal_uncategorized_foreign_affiliation_ownerless_agents_ineligible`, `test_own_agent_normal_requires_delegate_own_agent_right_and_shows_notice`, `test_own_agent_high_needs_non_owner_confirmer`, `test_feed_projection_for_recipient_agent_withholds_invisible`, `test_feed_refused_for_non_recipient_agent` |
+| C8 | D1 reading: creation also requires `grant_issue`. New decision-right kind `delegate_own_agent` with scope key `max_impact`. | `test_create_requires_governance_member_grant_issue_and_accept_per_collection`, `test_create_requires_read_coverage_and_editing_for_knowledge_kinds`, `test_own_agent_normal_requires_delegate_own_agent_right_and_shows_notice`, `test_delegate_own_agent_right_not_self_grantable_in_multi_member`, `test_authorizer_losing_grant_issue_accept_read_or_edit_stops_use` |
+| C9 | Any dependency change suspends (stricter than widening only). The dependency set is the `dependencies` block. | `test_collection_removal_making_scope_all_collections_suspends`, `test_grant_revoke_and_reissue_does_not_revive_old_confirmations`, `test_decision_right_or_role_change_suspends_dependent_delegations`, `test_pending_renewal_discarded_on_dependency_change`, `test_eligible_confirmer_policy_change_suspends_even_before_confirming` |
+| C10 | Approval `generation`, the preview/candidate-digest flow, an explicit `expires_at` on create, and the dynamic second-confirmer cap (`effective_until`). The two digests `terms_sha256` (no id) and `record_sha256 = sha256({id, terms_sha256})`; the `eligible_confirmers` snapshot, immutable per generation. | `test_delegation_create_requires_preview_candidate_sha256`, `test_confirmations_counted_from_events_unique_actor_and_generation`, `test_confirm_requires_current_expected_record_sha256_and_generation`, `test_second_confirmer_short_grant_enforced_dynamically_no_409_loop`, `test_default_expiry_30_max_90_past_refused_ge_expired`, `test_expiry_capped_by_creator_grant`, `test_renew_normal_new_generation_old_confirmations_void`, `test_renew_high_old_terms_only_while_effectively_active`, `test_preview_mints_no_id_and_create_reproduces_terms_digest`, `test_create_compares_terms_digest_before_minting_id_and_binds_record_digest`, `test_second_confirmation_does_not_change_terms_or_record_digest`, `test_confirmer_outside_eligible_snapshot_refused`, `test_counted_confirmer_current_authority_rechecked_at_use` |
+| C11 | Endpoints: `POST /v1/delegations/preview`, `POST /v1/delegations`, `GET /v1/delegations[/{id}]`, `POST …/{id}/confirm`, `POST …/{id}/renew/preview`, `POST …/{id}/renew`, `DELETE …/{id}`, `POST /v1/reversals`, `GET /v1/automation/feed`, `GET /v1/automation/summaries/{date}`. | `test_delegation_create_requires_preview_candidate_sha256`, `test_agent_runtime_cannot_preview_create_confirm_renew_end_reverse`, `test_confirm_requires_current_expected_record_sha256_and_generation`, `test_renew_normal_new_generation_old_confirmations_void`, `test_end_immediate_exempt_from_budgets_and_health`, `test_reversal_founder_only_automation_only_exact_acceptance_event`, `test_feed_projection_for_recipient_agent_withholds_invisible`, `test_feed_refused_for_non_recipient_agent` |
+| C12 | Event type names (`delegation_created`, `delegation_confirmed`, `delegation_renewed`, `delegation_state_changed`, `delegation_ended`, `delegation_applied`, `delegation_fallback`, `automation_summary_produced`, `automation_burst_detected`). Label names: `acceptance`, `trust`, `reversal`, `automation`, `review_relation` and its values, and `object_revision`, `base_object_revision`, `base_binding`. | `test_new_event_types_refused_from_clients_and_carry_collection`, `test_labels_on_retrieve_list_get_receipts_context_receipts_events_index`, `test_review_relation_human_submitter_owner_is_same_recorded_owner`, `test_metadata_only_change_conflicts_stale_full_base`, `test_body_only_base_not_delegable` |
+| C13 | The gate fallback and authorizer reason codes, the delegation and reversal error codes, and the notice code `two_person_review_recommended`. | `test_normal_delegation_active_one_founder_with_notice`, `test_human_deferred_proposal_not_delegable`, `test_human_disposed_original_not_delegable`, `test_item_acceptance_on_knowledge_object_refused`, `test_delegate_reject_and_conflicted_refused`, `test_delegate_needs_own_read_grant`, `test_every_refusal_has_durable_per_item_fallback_after_rebuild` |
+| C14 | All automation-accepted knowledge stays `external_untrusted` (D5 extended). | `test_self_accepted_and_delegated_knowledge_external_untrusted`, `test_review_relation_confers_no_trust`, `test_reversal_deferral_never_promotes_trust`, `test_rollback_build_keeps_automation_accepted_knowledge_external_untrusted` |
+| C15 | Intake-package originals and externally authoritative collections are not delegable (D10 extended to delegations; human source adoption). | `test_intake_package_and_external_authority_items_not_delegable` |
+| C16 | A human acknowledgement is also required for originals declared below the collection default. | `test_lowering_refused_for_delegate_revision_new_and_original`, `test_human_accept_lowering_needs_explicit_ack_incl_knowledge_new` |
+| C17 | The legacy body-only base is not delegable. `base_object_revision` is accepted on PUT. | `test_body_only_base_not_delegable`, `test_metadata_only_change_conflicts_stale_full_base`, `test_put_knowledge_with_base_object_revision_accepted_and_stale_conflicts` |
+| C18 | Budget constants and `BURST_FRACTION`: attempts 240 per agent and 600 per service per hour; effects 60 per record and 120 per agent per hour; 50 non-terminal delegations; 20 scope collections and 20 submitters; 8 KiB definition; `BURST_FRACTION` 0.5. The attempt budget lives in memory and the effect budget is rebuilt from events. | `test_attempt_budget_checked_before_gate_and_alerts`, `test_effect_budget_exhaustion_falls_back_with_reason_and_alert`, `test_derived_indexes_rebuild_identical` |
+| C19 | One durable fallback event per (record, generation, canonical, version, reason), with no aggregation. | `test_every_refusal_has_durable_per_item_fallback_after_rebuild`, `test_fallback_dedup_per_record_version_reason` |
+| C20 | The override key is only `content:<sha256>`, entity-wide and cross-route. Declared source claims never block. | `test_identical_bytes_cross_route_not_reaccepted_by_delegate`, `test_declared_source_version_claims_do_not_block` |
+| C21 | Reversal outcomes are `rejected` and `deferred`. Downstream is bounded to 100 entries. Notify, with no `stale` flag. | `test_reversal_founder_only_automation_only_exact_acceptance_event`, `test_reversal_refuses_later_revision`, `test_reversal_checks_read_coverage_of_current_and_restored`, `test_reversal_restoring_lower_sensitivity_needs_ack`, `test_reversal_available_after_delegation_ended_or_expired`, `test_reversal_event_removed_and_restored_replay_consistent`, `test_restored_human_accepted_revision_regains_internal`, `test_downstream_bounded_from_indexes` |
+| C22 | Derived indexes and files (item 11). The report path `derived/automation/summary-<date>.json` and format `keel-automation-summary/1`. | `test_derived_indexes_rebuild_identical`, `test_summary_schema_v1_content_free`, `test_reversal_event_removed_and_restored_replay_consistent` |
+| C23 | The daily job's transaction key, run register `secrets/automation-runs.json`, fixed UTC window, systemd order, and overdue state as a warning. | `test_automation_check_journaled_crash_recovers`, `test_automation_check_repeat_safe_same_bytes`, `test_reconciliation_runs_before_anchor_and_overdue_is_warning` |
+| C24 | Oversight health gate: delegated acceptance is blocked after a failure or after 50 h without a successful run. | `test_oversight_unhealthy_blocks_delegated_accept_not_founders` |
+| C25 | Agent-recipient feed projection (`withheld_items`). The client event type `automation_summary_delivered`. | `test_feed_projection_for_recipient_agent_withholds_invisible`, `test_feed_refused_for_non_recipient_agent`, `test_delivery_receipt_client_event_recorded` |
+| C26 | MCP tools `keel_list_my_delegations` and `keel_accept_within_delegation`, and the changed instructions text. | `test_mcp_adds_only_list_my_delegations_and_accept_within_delegation` |
+| C27 | Overlap: an agent names its `delegation_id`, so there is no implicit selection. `also_matched` is a Phase B concept and is not used. | No dedicated test in the design. Nearest coverage: `test_mcp_adds_only_list_my_delegations_and_accept_within_delegation`, and the regression requirement that agent `accept` without `delegation_id` keeps today's `governance_requires_human` error (existing suite). |
+| C28 | Request tokens `candidate_sha256`, `expected_record_sha256`, `generation` and `base_object_revision`, each only in its designated top-level position; one confirm schema for records and pending renewals; codes `confirmer_not_in_snapshot` and `already_fired`. | `test_request_tokens_accepted_only_in_designated_position_and_verified`, `test_request_tokens_refused_in_definition_metadata_frontmatter_nested_and_other_endpoints`, `test_put_knowledge_with_base_object_revision_accepted_and_stale_conflicts`, `test_pending_renewal_confirmed_with_same_confirm_schema`, `test_confirmer_outside_eligible_snapshot_refused`, `test_delegated_deferral_is_final_no_second_fire_same_key` |
+| C29 | A delegated fire is final per (record id, generation, object, version); resumption only by new generation, version or record. | `test_delegated_deferral_is_final_no_second_fire_same_key`, `test_deferred_item_resumable_only_by_new_generation_version_or_record` |
+| C30 | The rollback build (Phase A schema and trust understood, delegated execution disabled) and the window for unmodified `a1687d0`. | `test_rollback_build_loads_phase_a_schema_and_refuses_delegated_execution`, `test_rollback_build_keeps_automation_accepted_knowledge_external_untrusted`, `test_rollback_build_preserves_records_events_and_contributions`, rehearsals `test_rehearsal_r1_rollback_build_on_migrated_copy`, `test_rehearsal_r2_restore_a1687d0_before_phase_a_schema`, `test_rehearsal_r3_a1687d0_refuses_phase_a_state` |
+
+Further tests of the plan that support these choices without being specific to one of them:
+`test_delegation_body_reserved_keys_refused_at_any_depth`,
+`test_reserved_label_keys_refused_top_level_metadata_frontmatter_body_even_if_equal`,
+`test_knowledge_update_strips_prior_acceptance_and_trust`, `test_high_delegation_awaiting_second_then_active_distinct_founder`,
+`test_single_member_high_stays_pending`, `test_new_revision_after_human_acceptance_is_delegable`,
+`test_system_change_decision_grant_never_delegable_any_wrapper`, `test_handlers_use_authorization_executor_not_actor_id`,
+`test_submitter_matching_uses_authenticated_fields_only`, `test_scope_ref_is_not_evaluated`,
+`test_legacy_human_accepted_objects_unchanged`, `test_disposition_and_fire_log_atomic_on_crash`,
+`test_scoped_export_provenance_outside_repo_no_authority`.
+
+**Rollback build.** The rollback build of design §16 step 7 (C30) is the same Phase A code run with the
+environment variable `KEEL_DELEGATED_EXECUTION=0` (Settings field `delegated_execution=False`). It loads and
+validates the Phase A schema, derives labels and trust exactly as Phase A, refuses delegated `accept` with
+today's `governance_requires_human` error, refuses delegation create, confirm and renew, and keeps reads, end
+and reversal available. It never deletes or rewrites records, events or contributions. Unmodified `a1687d0`
+is a valid rollback target only before the first Phase A schema element or content is persisted; rehearsals
+R1–R3 (`test_rehearsal_r1_rollback_build_on_migrated_copy`, `test_rehearsal_r2_restore_a1687d0_before_phase_a_schema`, `test_rehearsal_r3_a1687d0_refuses_phase_a_state`) cover both paths and the negative
+control.
+
+**Implementation notes where the design is silent.** These are the minimal choices made while building
+Phase A; none adds a mechanism. Error codes the design does not name: an ineligible delegate at preview or
+create is `422 delegate_not_eligible` (the gate's reason code); the rollback build refuses create, confirm
+and renew with `422 delegated_execution_disabled`; the attempt budget answers `429 rate_limited`
+(`delegated_attempt_budget_exhausted`); an unknown `max_impact` value is `400 invalid_max_impact`; create
+without `expires_at` is `400 expires_at_required`; a definition over 8 KiB is `400 definition_too_large`;
+renewing a record that is awaiting its second confirmation is `409 awaiting_second_confirmation`;
+confirming a current generation that is not effectively awaiting or active is `409 record_changed`;
+confirm, renew or end on an ended record is `409 already_ended`. The own-agent right is required only at
+normal impact (§4.3 `max_impact`, §7.4). The human sensitivity-lowering acknowledgement applies to the
+`accepted` outcome. For `item_acceptance`, both the proposal author and the original's submitter must be in
+`scope.submitters`. The acceptance index keeps the latest event per canonical ref and version, because
+human dispositions of revision proposals target the knowledge object's ref. A high-impact renewal of an
+expired or suspended record is kept as `pending_renewal` as well; it has no usable terms until the second
+founder confirms. Legacy knowledge rejections carry no content digest, so only new events feed the override
+registry for knowledge.

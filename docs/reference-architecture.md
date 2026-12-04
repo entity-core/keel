@@ -20,7 +20,7 @@ Inherited from the specification and binding for every Keel:
 4. **The service is the only writer.** People and agents change the Keel only through the contract. Storage is never written directly (§3.1).
 5. **Start small.** A first Keel runs on files, Markdown knowledge objects, append-only JSON logs and a handful of agents. Databases, queues, vector stores and orchestration platforms are added only when volume or retrieval needs justify them (spec §34.5).
 6. **Secret-free templates and exports.** Credentials never live in templates, intake packages, exports or the Git repository; the entity supplies them at provisioning (spec §35.2).
-7. **Agents recommend; authorized humans decide** (Principle 27). Acceptance, approval, grants and exports need a human holding the matching decision right, or a standing rule that such a human confirmed. The minimum Keel has no standing rules.
+7. **Agents recommend; authorized humans decide** (Principle 27). Acceptance, approval, grants and exports need a human holding the matching decision right, or a standing rule that such a human confirmed. Scoped delegations — time-bounded standing rules (spec §23.7) — are *(triggered)* by owner decision (§4.5). Standing rules proper are a later phase. This is a deliberate step beyond Minimum Viable EIOS (spec §36), which adds autonomy only where earlier cycles earned it.
 8. **Content is data, not instruction** (Principle 28). The service evaluates authorization from System-zone definitions and grants, never from a model reading content.
 9. **Producing is not accepting** (Principle 29). Every write is preserved and receipted; acceptance is a separate, recorded act.
 10. **One authoritative source at a time** (Principle 30). Every collection and item declares its authority; copies are labelled.
@@ -106,6 +106,7 @@ repo/                         # Git, service-written
     circles.yaml              # circle membership of actors (spec §14)
     agents/                   # agent + integration definitions, one file per agent
     grants/                   # access grants (spec §15.6)
+    delegations/              # scoped delegation records dl_*.yaml, service-written only (§4.5)
     terms.md                  # entity data-use terms
     classification.yaml       # data classes and sensitivity rules
     boundaries.yaml           # hard and soft boundary rules (spec §15)
@@ -121,6 +122,15 @@ originals/sha256/…            # object store
 events/YYYY/MM/DD.jsonl
 audit/YYYY/MM/DD.jsonl
 derived/                      # indexes, History view, other projections
+  acceptance-index.json       # status, route and trust per original and knowledge object (§3.7)
+  proposal-index.json         # proposal state and decider
+  authority-index.json        # delegation confirmations per record, generation and digest (§4.5)
+  fire-index.json             # unique delegation fire keys
+  fallback-index.json         # latest delegation fallback reason per item and version
+  override-registry.json      # content keys that automation may not re-accept
+  disclosure-index.json       # who received which ref and object revision
+  reference-index.json        # which knowledge objects reference which refs
+  automation/                 # daily automation summary reports (§4.5)
 intake/                       # staged packages and import reports
 ```
 
@@ -174,9 +184,9 @@ Audit records carry `audit_id`, `time`, `record_type` (`auth`, `access_check`, `
 
 ### 3.6 Event types
 
-Keel uses the spec §18.3 types wherever one fits (for example `file_uploaded`, `email_received`, `access_changed`, `agent_definition_updated`). It adds refinements where the spec has none: `item_received`, `item_accepted`, `item_rejected`, `item_deferred`, `item_conflicted`, `grant_issued`, `grant_revoked` (both also recorded as `access_changed`), `integration_definition_changed`, `authority_transferred`, `intake_package_imported`, `export_produced`, `restore_rehearsed`, `grounding_check_run`, `incident_recorded`, `erasure_recorded`.
+Keel uses the spec §18.3 types wherever one fits (for example `file_uploaded`, `email_received`, `access_changed`, `agent_definition_updated`). It adds refinements where the spec has none: `item_received`, `item_accepted`, `item_rejected`, `item_deferred`, `item_conflicted`, `grant_issued`, `grant_revoked` (both also recorded as `access_changed`), `integration_definition_changed`, `authority_transferred`, `intake_package_imported`, `export_produced`, `restore_rehearsed`, `grounding_check_run`, `incident_recorded`, `erasure_recorded`. Scoped delegations (§4.5) add `delegation_created`, `delegation_confirmed`, `delegation_renewed`, `delegation_state_changed`, `delegation_ended`, `delegation_applied`, `delegation_fallback`, `automation_summary_produced` and `automation_burst_detected`, and use the spec type `state_reverted` for reversals (spec §18.4). They result only from `delegations` operations, delegated `accept`, `reversals` and the automation check (§6).
 
-**Governance events are emitted only by the service** as the result of a contract operation (`accept`, `grants`, `exports`, authority transfer). Clients may record only observation types listed in `system/classification.yaml` under `client_event_types` (for example `meeting_held`, `customer_feedback_received`, `market_signal_captured`).
+**Governance events are emitted only by the service** as the result of a contract operation (`accept`, `grants`, `exports`, authority transfer, `delegations`, `reversals`). Clients may record only observation types listed in `system/classification.yaml` under `client_event_types` (for example `meeting_held`, `customer_feedback_received`, `market_signal_captured`).
 
 ### 3.7 Collections and knowledge objects
 
@@ -202,7 +212,7 @@ revision: 3f9c…                    # server-controlled: Git blob SHA of the ob
 
 Knowledge objects follow spec §20.2. `status` (`proposed`, `reviewed`, `accepted`, `superseded`; flags `stale`, `disputed`; the v0 service produces `proposed` and `accepted` here, and `reviewed`, `superseded`, `stale` and `disputed` are spec vocabulary it does not yet produce), `revision` and any `authority` block are **server-controlled**: an edit that changes them is rejected. An item-level `authority` block is needed only when an item differs from its collection *(triggered)*.
 
-Status of items that are not knowledge objects (originals, work outputs) is held in a derived status index rebuilt from acceptance events.
+Status of originals and knowledge objects is held in a derived **acceptance index** (status, route and trust per canonical object), rebuilt from authenticated disposition and reversal events. `acceptance`, `trust`, `object_revision` and `base_object_revision` are also **server-controlled**. The reserved label keys `acceptance`, `accepted_via`, `accepted_by`, `accepted_event`, `accepted_from`, `self_accepted`, `review_relation`, `second_review`, `confirmations`, `delegated_by`, `automation`, `fallback`, `reversal`, `reversed_by`, `object_revision`, `base_object_revision`, `trust`, `impact`, `record_sha256`, `terms_sha256`, `candidate_sha256`, `expected_record_sha256` and `eligible_confirmers` are refused, even with an unchanged value, at the top level of client `metadata`, of frontmatter inside `content` and of request bodies; the only exception is a request token in its designated top-level position on its own endpoint (§4.5, §5.2). An `origin` in client metadata stays data.
 
 Proposals, including proposed knowledge revisions, are stored under `proposals/` with their target, base revision, author and state. Proposal state uses the same words as receipts: `proposed` until decided, then `accepted`, `rejected`, `deferred` or `conflicted` (spec §17.6, §20.2); proposals stored earlier as `open` are reported and filtered as `proposed`. They are backed up and exported with the repository, and retrieval never returns them as accepted content: undecided knowledge proposals are visible at once in `retrieve` and `GET /v1/items`, labelled `kind: proposal` with their own status — `proposed`, `deferred` or `conflicted` — and never `accepted` (spec §20.2, Principle 29). Until a work output is accepted, its only copy is protected from cleanup (spec §17.6).
 
@@ -210,7 +220,7 @@ Proposals, including proposed knowledge revisions, are stored under `proposals/`
 
 ### 4.1 Principal types
 
-Every credential belongs to one principal: a **human** actor or an **agent runtime** of a registered agent definition. Governance operations — `accept`, `grants`, `credentials`, `exports`, authority transfer — are refused for agent runtimes, whatever their grant says. An agent may propose; a human accepts.
+Every credential belongs to one principal: a **human** actor or an **agent runtime** of a registered agent definition. Governance operations — `accept`, `grants`, `credentials`, `exports`, authority transfer — are refused for agent runtimes, whatever their grant says, except `accept` with `accepted` or `deferred` within an active delegation naming the runtime's agent definition (§4.5). Delegation lifecycle and reversal are governance operations for governance members. An agent may propose; a human accepts, or decides in advance through a delegation.
 
 Each governance operation also requires the matching decision right in `system/decision-rights.yaml`: `accept` a right over the target's collection or decision type, `grants` and agent `credentials` a grant-issuing right (human credential self-rotation is the exception in §4.2), `exports` an export right. A full export, or any export containing audit records, also requires the audit right (spec §32.3). Being human is necessary, not sufficient.
 
@@ -238,6 +248,59 @@ Each governance operation also requires the matching decision right in `system/d
 - No actor issues a grant to itself or to its own agent runtimes unless the governance layer has only one member; otherwise a second member of the governance layer approves it.
 - A material change to an agent's integration definition (new data class, recipient, retention, or a processor not on the permitted list) suspends the affected grants until a human approves them again (spec §17.2).
 - Revoking a grant or credential takes effect on the next request and ends any offline allowance (§9.3).
+- A delegation never exceeds the intersection of its confirmers' current rights. A founder's own agent receives high-impact authority only with a confirmer who is not its owner. Lowering impact policy requires two distinct founders. There is no single-member exemption.
+
+### 4.5 Scoped delegations *(triggered by owner decision)*
+
+A scoped delegation lets a governance member decide in advance, within explicit bounds, that a named agent may `accept` or `defer` submissions (Principle 27, spec §23.7). It is a time-bounded standing rule; standing rules proper are a later phase. Content never creates, widens or activates a delegation (Principle 28), and agents never decide entity matters themselves (spec §13.2).
+
+**Records and digests.**
+
+- Records live at `system/delegations/dl_<id>.yaml` (`keel://system/delegation/<id>`). Only the service writes them, in signed commits; `propose` cannot create them. A malformed record makes the System model invalid, and a foreign commit confers nothing.
+- The client `definition` holds `purpose`, an informational `scope_ref` (never evaluated), action `accept`, `outcomes` (a subset of `accepted` and `deferred`, spec §17.6), `delegate`, `scope` (explicit `collections` or `["*"]`, `item_kinds`, `max_sensitivity`, optional `submitters`) and `expires_at`.
+- A fixed `confidence: {match: exact, fallback: proposal}` block is visible on every record.
+- The server block holds the approval `generation`, impact and reasons, state, an `eligible_confirmers` snapshot taken before the first confirmation and immutable within the generation, and `dependencies`: every policy input used for impact, eligibility and authorization, bound by `dependencies_sha256`.
+- Two digests: `terms_sha256` over the reviewed terms (no id) and `record_sha256 = sha256({id, terms_sha256})`. A preview returns `candidate_sha256` (the terms digest) and mints no id; create and renew recompute and compare it before anything is written (`409 candidate_changed`).
+
+**Eligibility.** A delegate is an active agent definition with `category` `organization_agent` or `founder_agent`, a human `owner` and an `affiliation` equal to the entity id. `personal_agent` and uncategorized agents are ineligible; eligibility is never inferred from names. An agent is a founder's *own agent* when its recorded owner is that founder.
+
+**Rights.**
+
+- **Create** (confirmation 1): a human governance member with `grant_issue`, `accept` over every scoped collection, read coverage of every scoped collection at `max_sensitivity`, and editing authority when knowledge kinds are in scope. For a delegation to the creator's own agent, also the decision right `delegate_own_agent` (scope key `max_impact`), the separate decision right that spec §23.5 requires; it is not self-grantable in a multi-member governance layer.
+- **Confirm** (confirmation 2): the same rights, from a distinct actor listed in the generation's `eligible_confirmers`.
+- **Renew or reactivate**: the create authorization again, against the current model, as a new generation.
+- **End**: any human governance member, immediately. **Reverse**: see below.
+- Delegated authority never qualifies anyone to create or confirm.
+
+**Impact** (fail closed, spec §32). High impact means: all collections; a collection whose data class or own `security_class` is `foundation` or `board`, or unknown or missing; a collection whose `default_sensitivity` ranks at or above `high_impact_from` (default `confidential`); or a `max_sensitivity` at or above that rank. Impact is recomputed at every use, and a target above the record's impact is refused. Lowering sensitivity is never automatic.
+
+**State and confirmation.**
+
+- States: `awaiting_second`, `active`, `suspended`, `expired`, `ended` (terminal).
+- Normal impact needs one confirmation, high impact two from distinct founders. With a one-member governance layer, high impact stays `awaiting_second`. A record with fewer than two counted confirmations carries `second_review: recommended` and the notice `two_person_review_recommended`.
+- Confirmations are counted from authenticated events bound to the current `record_sha256`, which includes the generation, so suspension, renewal or a restored right never revives an old confirmation.
+- `expires_at` defaults to 30 days, may not exceed 90, and is capped by the creator's covering read grants; expiry applies at use (`>=`).
+- Any change to a bound dependency or to record-wide impact suspends the record in the same commit. Reactivation is a renewal. Ending is exempt from budgets and health gates.
+
+**Shared acceptance gate.** Every `accept`, human or delegated, passes one gate; an agent runtime must name its `delegation_id`.
+
+- The service resolves the effective kind and canonical target. Only originals, new knowledge, knowledge revisions with a full base `object_revision`, and item acceptances of originals are delegable. Decisions, System changes, intake-package originals and externally authoritative collections stay human-only.
+- Human precedence: items a human already decided, and byte-identical content a human overrode, are refused.
+- Exact scope is checked on authenticated fields only (collection, effective sensitivity, submitter, kind, outcome).
+- The delegate needs its own read grant, and every counted confirmer must hold the required rights **now** (the delegation is the intersection of their current rights).
+- A delegated fire is final per (record, generation, object, version); resumption needs a new generation, version or record.
+- Attempt and effect budgets bound use. Every refusal after the attempt budget writes one durable `delegation_fallback` with its reason; the item stays proposed or received.
+
+**Labels and trust.** Every disposition carries an `acceptance` label: status, route (`human` or `delegation`), the executing runtime as `accepted_by`, the counted authorizers in `accepted_via`, `self_accepted` when the delegate is the submitter's agent definition, and a `review_relation` that confers no trust and no authority (spec §20.2). Knowledge is `origin: internal` only when its exact `object_revision` was accepted on the human route; automation never makes content `internal`.
+
+**Reversal.** `POST /v1/reversals` lets a human governance member reverse one exact automation acceptance to `rejected` or `deferred`, with current rights over both the current and the restored state, even after the delegation ended, expired or was suspended. It is expressed as new events (`state_reverted`, spec §18.4); nothing is deleted (Principle 31). Automation may not re-accept byte-identical content that a founder reversed or a human rejected; humans still may. Reversal changes canonical disposition, trust and retrieval eligibility from now on; it cannot undo what a recipient already consumed, copied or acted on outside the Keel, and the event lists the downstream recipients (bounded).
+
+**Daily automation check and report contract.**
+
+- `keel check automation` runs daily before anchoring (§6): it persists expiry and suspension, discards stale pending renewals, writes a content-free summary `derived/automation/summary-<date>.json` (format `keel-automation-summary/1`) with an `automation_summary_produced` event, and sets `standing_authority` health. It is journaled and repeat-safe.
+- Burst alerts are `automation_burst_detected` events plus incidents.
+- A failed check, or no successful run for 50 hours, blocks delegated acceptance only; founders' operations are never gated.
+- Consumers read `GET /v1/automation/feed` and `GET /v1/automation/summaries/{date}` (governance members in full; agents marked `automation_summary_recipient` as a projection that never names invisible items), deliver outside the Keel, and record delivery as the client event `automation_summary_delivered`. Delivery is never approval.
 
 ## 5. Service contract v1 (draft)
 
@@ -260,16 +323,26 @@ A small HTTP API. Every profile offers it unchanged; switching profile or host c
 | `GET /v1/items/{ref}` | human, agent | — | — (context receipt written) |
 | `GET /v1/items?collection=&status=&include_rejected=` | human, agent | filters, cursor | — |
 | `POST /v1/knowledge` | human, agent | `collection`, `content` | `proposed` |
-| `PUT /v1/knowledge/{id}` | human, agent | `base_revision` (blob SHA of the body, §3.7), `content` | `proposed` (a proposed revision) or `409` conflict |
+| `PUT /v1/knowledge/{id}` | human, agent | `base_revision` (blob SHA of the body, §3.7), `base_object_revision` (full base version; required for delegated acceptance, §4.5), `content` | `proposed` (a proposed revision) or `409` conflict |
 | `POST /v1/propose` | human, agent | `target_ref` or new decision, `rationale`, `evidence_refs` | `proposed` |
 | `GET /v1/proposals?state=proposed` | human, agent | filters (`open` is read as `proposed`) | — (the review queue) |
-| `POST /v1/accept` | human | `target_ref`, `target_revision`, `outcome` (`accepted`, `rejected`, `deferred`, `conflicted`), `reason` | the outcome |
+| `POST /v1/accept` | human; agent only with `delegation_id` | `target_ref`, `target_revision`, `outcome` (`accepted`, `rejected`, `deferred`, `conflicted`; agents only `accepted`, `deferred`), `reason`, `delegation_id`, `sensitivity_change` | the outcome |
 | `POST /v1/events` | human, agent | an observation event of an allowed client type | `recorded` |
 | `POST /v1/grants` · `DELETE /v1/grants/{id}` | human | grant per spec §15.6 | `issued` / `revoked` |
 | `POST /v1/credentials` · `DELETE /v1/credentials/{id}` | human | principal, runtime; self-rotation / agent issuance per §4.2 | `issued` / `revoked` |
 | `POST /v1/enrollments` | human subject | no body fields; idempotency key | enrollment ID and one-time code |
 | `POST /v1/enrollments/{id}/approve` | distinct governance human | no body fields; idempotency key | approved enrollment, never its code |
 | `POST /v1/enrollments/{id}/redeem` | private code holder, unauthenticated | subject, enrollment_code; strict attempt limit | one-time credential; prior credentials revoked |
+| `POST /v1/delegations/preview` | governance human | `definition` | — (candidate, `candidate_sha256`, impact, eligible confirmers, notice; nothing written) |
+| `POST /v1/delegations` | governance human | `definition` (with `expires_at`), `candidate_sha256` | `active` or `awaiting_second` |
+| `GET /v1/delegations` · `GET /v1/delegations/{id}` | governance human; agent only its own active records | — | — |
+| `POST /v1/delegations/{id}/confirm` | distinct governance human | `expected_record_sha256`, `generation` | the record state |
+| `POST /v1/delegations/{id}/renew/preview` | governance human | `expires_at` (optional) | — (candidate, `candidate_sha256`) |
+| `POST /v1/delegations/{id}/renew` | governance human | `expires_at`, `candidate_sha256` | the new generation's state |
+| `DELETE /v1/delegations/{id}` | governance human | — | `ended` |
+| `POST /v1/reversals` | governance human | `target_ref`, `acceptance_event_id`, `target_object_revision`, `outcome` (`rejected`, `deferred`), `reason`, `sensitivity_change` | the outcome |
+| `GET /v1/automation/feed?after=&limit=` | governance human; recipient agent (projection) | cursor | — (context receipt written) |
+| `GET /v1/automation/summaries/{date}` | governance human; recipient agent (projection) | — | — (context receipt written) |
 | `POST /v1/exports` | human | `scope` (full or scoped), `purpose` | `produced` |
 | `POST /v1/intake-packages` | human, agent | package (§7) | `staged`, then the import report |
 
@@ -297,13 +370,13 @@ Every write returns:
 
 ### 5.5 Retrieval, disclosure and context receipts
 
-`retrieve` returns ranked items, each with `ref`, `kind`, `status`, `excerpt`, `source_refs`, `sensitivity` and `origin` (`internal` or `external_untrusted`, so agents can treat untrusted inbound content as data). Each result and each `GET /v1/items` entry also reports `provenance` (submitter, source, received time) as a property separate from acceptance (spec §20.6). The service does not assert a spec §21.4 `origin_class`; that belongs to a future classification step. Proposals always carry `origin: external_untrusted`, and their `source_refs` is `[]`; for knowledge objects `provenance.received_time` is the creation time of the proposal that was accepted. Only the top-level `origin` is authoritative: an `origin` inside client-supplied metadata is data, never a trust label (Principle 28). Retrieval considers at most the newest 200 visible proposals and indexes at most 20,000 characters of each; `proposal_candidates.truncated` reports when the cap applied. Only `accepted` items are accepted knowledge; undecided contributions are returned labelled with their status. Rejected items stay stored but are left out of `retrieve` and `GET /v1/items` unless the caller sets `include_rejected` or, on `GET /v1/items`, filters explicitly with `status=rejected`; they are then still labelled `rejected`. An answer combined from several items carries the most restrictive sensitivity of its sources (spec §15.6). Lists of withheld items are *(triggered)* by the first external or partner recipient; until then nothing about withheld items is returned.
+`retrieve` returns ranked items, each with `ref`, `kind`, `status`, `excerpt`, `source_refs`, `sensitivity` and `origin` (`internal` or `external_untrusted`, so agents can treat untrusted inbound content as data). Each result and each `GET /v1/items` entry also reports `provenance` (submitter, source, received time) as a property separate from acceptance (spec §20.6). The service does not assert a spec §21.4 `origin_class`; that belongs to a future classification step. Proposals always carry `origin: external_untrusted`, and their `source_refs` is `[]`; for knowledge objects `provenance.received_time` is the creation time of the proposal that was accepted. Only the top-level `origin` is authoritative: an `origin` inside client-supplied metadata is data, never a trust label (Principle 28). Each result also carries the labels `acceptance` (status, route `human` or `delegation`, executor, authorizers, `self_accepted`, `review_relation`), `reversal`, `automation` and `trust`, and knowledge carries its `object_revision` (§4.5). Knowledge is `origin: internal` only after human acceptance of that exact revision; automation-accepted knowledge stays `external_untrusted`. Retrieval considers at most the newest 200 visible proposals and indexes at most 20,000 characters of each; `proposal_candidates.truncated` reports when the cap applied. Only `accepted` items are accepted knowledge; undecided contributions are returned labelled with their status. Rejected items stay stored but are left out of `retrieve` and `GET /v1/items` unless the caller sets `include_rejected` or, on `GET /v1/items`, filters explicitly with `status=rejected`; they are then still labelled `rejected`. An answer combined from several items carries the most restrictive sensitivity of its sources (spec §15.6). Lists of withheld items are *(triggered)* by the first external or partner recipient; until then nothing about withheld items is returned.
 
-A **context receipt** is written to the audit stream for **every disclosure** of entity content: `retrieve`, `GET /v1/items`, exports, calls to external processors, and channel output. It records the recipient, grant, purpose, returned refs with hashes, and transformations (summarized, redacted, generalized). Routing to a cheaper or faster processor never widens the candidate set or the recipients. Exports and channel output to external parties are also recorded as events referencing their context receipts (spec §31.2); routine calls to permitted processors stay in the audit stream.
+A **context receipt** is written to the audit stream for **every disclosure** of entity content: `retrieve`, `GET /v1/items`, exports, calls to external processors, and channel output. It records the recipient, grant, purpose, returned refs with hashes, `object_revision`, status and acceptance route, and transformations (summarized, redacted, generalized). Routing to a cheaper or faster processor never widens the candidate set or the recipients. Exports and channel output to external parties are also recorded as events referencing their context receipts (spec §31.2); routine calls to permitted processors stay in the audit stream.
 
 ### 5.6 Adapters
 
-- **MCP.** The MCP server exposes only `keel_whoami`, `keel_status`, `keel_retrieve`, `keel_get_item`, `keel_list_items`, `keel_ingest`, `keel_propose_knowledge`, `keel_propose` and `keel_list_proposals`. Governance operations are not exposed to agents. Each tool is a thin call with the runtime's own token. The server holds no entity content and no entity-wide credential; it may hold the runtime's operating-rules cache (§9.3).
+- **MCP.** The MCP server exposes only `keel_whoami`, `keel_status`, `keel_retrieve`, `keel_get_item`, `keel_list_items`, `keel_ingest`, `keel_propose_knowledge`, `keel_propose` and `keel_list_proposals`, plus `keel_list_my_delegations` and `keel_accept_within_delegation` when scoped delegations are in use (§4.5). Those two are delegated acceptance within an active delegation, not governance. Governance operations, including delegation lifecycle and reversal, are not exposed to agents. Each tool is a thin call with the runtime's own token. The server holds no entity content and no entity-wide credential; it may hold the runtime's operating-rules cache (§9.3).
 - **Unavailability is explicit.** When the Keel cannot be reached or a check has blocked the consumer, tools return `keel_unavailable` or `keel_blocked`, never empty results, so an agent cannot mistake an outage for "nothing found" and answer from its own model knowledge as if grounded.
 - **CLI and SDK.** Thin clients over the same endpoints; the CLI is the normal surface for human governance operations.
 - **Brokers.** A service that calls the contract on behalf of an actor passes that actor's identity and grant and never substitutes a broader credential. Its requests are evaluated as its own principal, narrowed to the actor's grant; a broker never performs governance operations.
@@ -324,7 +397,8 @@ These run from day one, because they catch failures that otherwise go unnoticed 
 | **Grounding (agent side)** | The same questions asked through each consumer's agent via MCP; the answer must contain the canary fact and cite refs that `retrieve` returned in that session. | Before a consumer gets a grant, then on a schedule *(triggered: scheduled runs once there are several consumers)* |
 | **Receipts** | Ingest a known item, compare `readback_sha256`, repeat with the same key, confirm one item and one event. | At deployment and after upgrades |
 | **Client conformance** | For each consumer: `whoami` matches its registration; an out-of-grant request returns `403`/`404`; an unauthenticated call returns `401`; a governance tool is absent from its MCP list. | Before a consumer gets a grant |
-| **Storage integrity** | Verify the event and audit hash chains, scrub originals against their content hashes, and flag commits not made by the service. | Daily |
+| **Standing authority** *(triggered, §4.5)* | `keel check automation`: reconcile delegation expiry and suspension, produce the daily automation summary, set `standing_authority` health. | Daily, before anchoring |
+| **Storage integrity** | Verify the event and audit hash chains, scrub originals against their content hashes, and flag commits not made by the service. With delegations: verify delegation records and their digests, acceptance and trust labels against the derived labels, and the fire log (one `delegation_applied` per delegated disposition, unique fire keys). | Daily |
 | **Export** | Produce a scoped export, reconstruct it in a clean instance, compare ids, counts, checksums and the server-side grounding answers. | At deployment and on a schedule (spec §35.4) |
 
 Results are recorded as `grounding_check_run` and `restore_rehearsed` events; failures write `incident_candidate` audit records. **Blocking** means: a failed consumer check suspends that consumer's grants; a failed server-side check marks the affected function unhealthy in `/v1/status`, and agents receive `keel_blocked`.
@@ -369,7 +443,7 @@ Material already retained is referenced, not ingested again.
 
 ## 8. Exports
 
-Export bundle format v1 is a directory or archive containing: for a full export, a Git bundle of the repository; for a scoped export, only the in-scope knowledge objects and the System-zone definitions needed to interpret them, at their current revisions and without repository history; the originals and events in scope; the import reports in scope; audit records in scope and within retention, only when the requester holds the audit right; `manifest.yaml` (scope, purpose, entity id, versions, counts, checksums, producing request) and the rebuild instructions. It never contains secrets, credential hashes or the idempotency index. Every export writes `export_produced` and a context receipt.
+Export bundle format v1 is a directory or archive containing: for a full export, a Git bundle of the repository; for a scoped export, only the in-scope knowledge objects and the System-zone definitions needed to interpret them, at their current revisions and without repository history; the originals and events in scope; the import reports in scope; audit records in scope and within retention, only when the requester holds the audit right; `manifest.yaml` (scope, purpose, entity id, versions, counts, checksums, producing request) and the rebuild instructions. It never contains secrets, credential hashes or the idempotency index. Every export writes `export_produced` and a context receipt. Full exports carry `system/delegations/` with its history. Scoped exports add, for each delegation referenced by an in-scope disposition, a provenance-only projection under `provenance/standing-authority/`, outside the repository part of the bundle; it confers no authority (§4.5).
 
 ## 9. Operations
 
@@ -471,7 +545,7 @@ The smallest instance that can be trusted with real entity work. It implements t
 - [ ] Integrity checks of §6 passing
 - [ ] Backup running and one restore rehearsed
 
-Deferred until triggered: channels and live meeting modes (§10), item-level authority blocks, per-task and short-lived credentials, withheld-item lists, full five-stage intake validation, scheduled agent-side grounding runs, erasure workflows, Keel Managed operator separation.
+Deferred until triggered: channels and live meeting modes (§10), item-level authority blocks, per-task and short-lived credentials, withheld-item lists, full five-stage intake validation, scheduled agent-side grounding runs, erasure workflows, Keel Managed operator separation, scoped delegations (triggered by owner decision, §4.5); standing rules (later).
 
 ## 14. Design review questions and roadmap
 
