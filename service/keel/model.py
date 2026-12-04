@@ -28,10 +28,14 @@ SYSTEM_FILES = {
     "provisioning-manifest": "system/provisioning-manifest.yaml",
 }
 # Per-record definitions: keel://system/<kind>/<id>
-SYSTEM_DIRS = {"actor": "system/actors", "agent": "system/agents", "grant": "system/grants"}
+SYSTEM_DIRS = {"actor": "system/actors", "agent": "system/agents", "grant": "system/grants",
+               "delegation": "system/delegations"}
 TEXT_FILES = {"terms": "system/terms.md", "founding-decision": "system/founding-decision.md"}
 
-DECISION_RIGHT_KINDS = {"accept", "grant_issue", "export", "audit", "system"}
+DECISION_RIGHT_KINDS = {"accept", "grant_issue", "export", "audit", "system", "delegate_own_agent"}
+# Phase A (scoped delegations): restrictive classification of data classes and collections (design §5.1, C3).
+SECURITY_CLASSES = ("ordinary", "foundation", "board")   # known values; ordering is not used
+IMPACT_LEVELS = ("normal", "high")                        # decision-right scope key `max_impact` (§4.3, C8)
 GRANT_OPERATIONS = {"read", "ingest", "propose", "record_event"}
 
 
@@ -97,7 +101,9 @@ class SystemModel:
             raise KeelError(422, "refused_by_policy", "invalid_governance_layer")
         cls = y(SYSTEM_FILES["classification"])
         self.sensitivity_levels: list[str] = cls.get("sensitivity_levels", ["public", "internal", "confidential"])
-        self.data_classes = {d["id"] for d in cls.get("data_classes", [])}
+        self.classification = cls
+        self.data_class_records = {d["id"]: d for d in cls.get("data_classes", [])}
+        self.data_classes = set(self.data_class_records)
         self.client_event_types = set(cls.get("client_event_types", []))
         self.collections = {c["id"]: c for c in y(SYSTEM_FILES["collections"]).get("collections", [])}
         self.processors = {p["id"]: p for p in y(SYSTEM_FILES["processors"]).get("processors", [])}
@@ -106,6 +112,7 @@ class SystemModel:
         self.actors: dict[str, dict] = {}
         self.agents: dict[str, dict] = {}
         self.grants: dict[str, Grant] = {}
+        self.delegations: dict[str, dict] = {}
         for path, data in files.items():
             if path.startswith("system/actors/"):
                 a = safe_yaml(data)
@@ -116,6 +123,11 @@ class SystemModel:
             elif path.startswith("system/grants/"):
                 g = safe_yaml(data)
                 self.grants[g["id"]] = grant_from_dict(g)
+            elif path.startswith("system/delegations/") and path.endswith(".yaml"):
+                rec = saa_from_dict(safe_yaml(data))
+                if path != f"system/delegations/{rec['id']}.yaml":
+                    raise KeelError(422, "refused_by_policy", "invalid_delegation_record")
+                self.delegations[rec["id"]] = rec
         if any(not self.is_human(a) for a in self.governance_layer):
             raise KeelError(422, "refused_by_policy", "governance_members_must_be_existing_humans")
 
@@ -140,7 +152,7 @@ class SystemModel:
         return [r for r in self.decision_rights if r.get("kind") == kind and holders & set(r.get("holders", []))]
 
     def has_right(self, actor_id: str, kind: str, collection: str | None = None,
-                  decision_type: str | None = None) -> bool:
+                  decision_type: str | None = None, max_impact: str | None = None) -> bool:
         for r in self.rights_of(actor_id, kind):
             scope = r.get("scope") or {}
             cols = scope.get("collections", "*")
@@ -148,6 +160,11 @@ class SystemModel:
             if collection is not None and not (cols == "*" or "*" in cols or collection in cols):
                 continue
             if decision_type is not None and not (types == "*" or "*" in types or decision_type in types):
+                continue
+            # `max_impact` (Phase A, §4.3): a right limited to normal impact never covers a high-impact request.
+            held = scope.get("max_impact")
+            if max_impact is not None and held is not None and \
+                    IMPACT_LEVELS.index(held) < IMPACT_LEVELS.index(max_impact):
                 continue
             return True
         return False
@@ -203,9 +220,18 @@ def validate_definition(doc):
                     scope = row.get("scope", {})
                     if not isinstance(scope, dict):
                         raise KeelError(400, "invalid_request", "definition_scope_required")
-                    for scope_value in scope.values():
+                    for scope_key, scope_value in scope.items():
+                        if scope_key == "max_impact":
+                            if scope_value not in IMPACT_LEVELS:
+                                raise KeelError(400, "invalid_request", "invalid_max_impact")
+                            continue
                         if scope_value != "*" and (not isinstance(scope_value, list) or any(not isinstance(x, str) for x in scope_value)):
                             raise KeelError(400, "invalid_request", "definition_scope_list_required")
+                    if k in ("data_classes", "collections") and "security_class" in row and \
+                            row["security_class"] not in SECURITY_CLASSES:
+                        raise KeelError(400, "invalid_request", "invalid_security_class")
+    if "form" in doc:
+        validate_saa(doc)
     if "principal_type" in doc and doc["principal_type"] != "human":
         raise KeelError(422, "refused_by_policy", "actors_must_be_human")
     if "actor" in doc:
@@ -215,3 +241,53 @@ def validate_definition(doc):
                 raise KeelError(400, "invalid_request", "grant_string_list_required")
         if doc.get("state", "active") not in ("active", "suspended", "revoked"):
             raise KeelError(400, "invalid_request", "invalid_grant_state")
+
+
+# ---------------------------------------------------------------------------- scoped delegations (Phase A)
+SAA_FORMS = ("delegation",)                     # Phase B adds "rule"
+SAA_STATES = ("awaiting_second", "active", "suspended", "expired", "ended")
+SAA_SERVER_KEYS = ("generation", "created_at", "created_by", "effective_expires_at", "expiry_capped_by", "impact",
+                   "impact_reasons", "eligible_confirmers", "dependencies", "dependencies_sha256", "terms_sha256",
+                   "record_sha256", "own_agent_of", "operationalizes", "state", "state_reason", "state_changed_at",
+                   "state_changed_by", "confirmations", "second_review", "pending_renewal", "lineage")
+FIXED_CONFIDENCE = {"match": "exact", "fallback": "proposal"}
+
+
+def validate_saa(doc: dict) -> None:
+    """Shared record format of design §3.2 (form: delegation). A malformed record makes the model invalid."""
+    def bad():
+        raise KeelError(422, "refused_by_policy", "invalid_delegation_record")
+    try:
+        if not isinstance(doc.get("id"), str) or not re.fullmatch(r"dl_[0-9a-f]{20}", doc["id"]):
+            bad()
+        if doc.get("form") not in SAA_FORMS or doc.get("record_version") != 1:
+            bad()
+        if set(doc) != {"id", "form", "record_version", "definition", "confidence", "server"}:
+            bad()
+        if doc["confidence"] != FIXED_CONFIDENCE:
+            bad()
+        from .validation import DelegationDefinition
+        DelegationDefinition.model_validate(doc["definition"])
+        server = doc["server"]
+        if not isinstance(server, dict) or set(server) != set(SAA_SERVER_KEYS):
+            bad()
+        if server["state"] not in SAA_STATES or server["impact"] not in IMPACT_LEVELS:
+            bad()
+        if type(server["generation"]) is not int or server["generation"] < 1:
+            bad()
+        for key in ("terms_sha256", "record_sha256", "dependencies_sha256"):
+            if not isinstance(server[key], str) or not re.fullmatch(r"[0-9a-f]{64}", server[key]):
+                bad()
+        if not isinstance(server["eligible_confirmers"], list) or not isinstance(server["confirmations"], list):
+            bad()
+        if not isinstance(server["dependencies"], dict):
+            bad()
+    except KeelError:
+        raise
+    except Exception:
+        bad()
+
+
+def saa_from_dict(doc: dict) -> dict:
+    validate_saa(doc)
+    return doc

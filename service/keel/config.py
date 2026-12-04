@@ -19,6 +19,9 @@ class Settings:
     max_body_bytes: int = 25 * 1024 * 1024
     rate_limit_per_minute: int = 600
     auth_failure_incident_threshold: int = 10  # failures per 5 minutes that raise an incident candidate
+    # Phase A rollback build (design §16 step 7, C30): False keeps the Phase A schema and trust derivation but
+    # refuses delegated accept (today's governance_requires_human error) and delegation create/confirm/renew.
+    delegated_execution: bool = True
 
     @classmethod
     def from_env(cls, **overrides) -> "Settings":
@@ -41,6 +44,7 @@ class Settings:
             tls_key=path("KEEL_TLS_KEY"),
             max_body_bytes=int(env.get("KEEL_MAX_BODY_BYTES", str(25 * 1024 * 1024))),
             rate_limit_per_minute=int(env.get("KEEL_RATE_LIMIT_PER_MINUTE", "600")),
+            delegated_execution=env.get("KEEL_DELEGATED_EXECUTION", "1") != "0",
         )
         values.update(overrides)
         return cls(**values)
