@@ -2313,3 +2313,40 @@ def test_cd5_item_acceptance_submitter_aligned_in_acceptance_and_automation(pk):
     orig = pk.service.store.original_meta(ref_.rsplit("/", 1)[1])
     assert ev["automation"]["submitter"] == principal_object(orig["received_by"])
     assert ev["automation"]["submitter"]["actor_id"] == "act_founder_a"
+
+
+def test_f3_replay_excludes_expired_fires_from_budget_window():
+    """Owner follow-up: 10,000 fires older than the window, replayed, never enter it; the first check visits none."""
+    from keel.indexes import Indexes
+    idx = Indexes()
+    old = datetime.now(timezone.utc) - timedelta(hours=2)
+    for i in range(10_000):
+        idx._apply({"event_type": "delegation_applied", "event_id": f"ev_{i}", "fire_key": f"k{i}",
+                    "outcome": "accepted", "record_ref": "keel://system/delegation/dl_x", "agent": "agt_design",
+                    "recorded_time": (old - timedelta(seconds=i)).strftime("%Y-%m-%dT%H:%M:%SZ")})
+    recent = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    idx._apply({"event_type": "delegation_applied", "event_id": "ev_new", "fire_key": "knew", "outcome": "accepted",
+                "record_ref": "keel://system/delegation/dl_x", "agent": "agt_design", "recorded_time": recent})
+    assert len(idx.fire) == 10_001 and len(idx.window) == 1         # nothing expired to visit
+    assert idx.effect_counts("keel://system/delegation/dl_x", "agt_design") == (1, 1)
+
+
+def test_automation_report_scale_warning_and_incident(pk, monkeypatch):
+    did, _ = pk.create()
+    pk.delegated_knowledge(did, "first fire")
+    pk.delegated_knowledge(did, "second fire")
+    day = _tomorrow()
+    monkeypatch.setattr(automation, "FIRE_SCALE_WARNING", 1)
+    automation.check_automation(pk.service, day)
+    report = json.loads(automation.summary_path(pk.service, day).read_bytes())
+    scale = report["warnings"]["scale"]
+    assert scale["code"] == "fire_scale_warning" and scale["fires"] == 2 and scale["threshold"] == 1
+    assert "bounded journaled index writes" in scale["message"] and "prebuilt reference index" in scale["message"]
+    assert pk.events("automation_summary_produced")[-1]["scale_warning"] == scale
+    assert any(e.get("incident_type") == "automation_scale" for e in pk.events("incident_recorded"))
+    feed = pk.get("/v1/automation/feed", pk.a).json()["events"]
+    assert feed[-1]["scale_warning"] == scale
+    monkeypatch.setattr(automation, "FIRE_SCALE_WARNING", 2000)
+    other = (datetime.now(timezone.utc) + timedelta(days=2)).strftime("%Y-%m-%d")
+    automation.check_automation(pk.service, other)
+    assert json.loads(automation.summary_path(pk.service, other).read_bytes())["warnings"]["scale"] is None

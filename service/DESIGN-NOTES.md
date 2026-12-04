@@ -579,3 +579,18 @@ needed because human dispositions of revision proposals target the knowledge obj
 reversal restores the previous revision's own acceptance and trust (§8.2, §10.3). This keeps "latest event
 wins" for the current state and adds no authority.
 
+**Known scale limits (owner decision 2026-12-04).** Codex verified F1–F5 as closed; what remains is about
+scale only and is documented rather than built:
+
+- each changed index file is fully serialized under the write lock;
+- a cold cache rebuilds the reference index by parsing all knowledge objects during reversal.
+
+Planned follow-up: "bounded journaled index writes and prebuilt reference indexes outside request paths",
+triggered by the scale warning. During replay or rebuild, fires already older than the budget window never
+enter the trailing-hour counters, so the first budget check after a restart visits none of them
+(`test_f3_replay_excludes_expired_fires_from_budget_window`). The daily `keel check automation` report carries
+`warnings.scale` (code `fire_scale_warning`, otherwise `null`) when the number of delegated fires recorded
+before the window end exceeds `FIRE_SCALE_WARNING = 2000` (`automation.py`). The `automation_summary_produced`
+event and the feed carry it as `scale_warning`, and the same run records an `automation_scale` incident
+(`test_automation_report_scale_warning_and_incident`).
+

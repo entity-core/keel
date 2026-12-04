@@ -18,6 +18,11 @@ from .util import KeelError, canonical_json, ref, sha256_hex
 
 SUMMARY_FORMAT = "keel-automation-summary/1"
 FEED_TYPES = ("automation_summary_produced", "automation_burst_detected")
+# Scale limit (owner decision 2026-12-04): above this many delegated fires, the bounded-work design needs
+# bounded journaled index writes and prebuilt reference indexes outside request paths before further growth.
+FIRE_SCALE_WARNING = 2000
+SCALE_WARNING_TEXT = ("delegated fires exceed FIRE_SCALE_WARNING: bounded journaled index writes and a prebuilt "
+                      "reference index are required before further growth")
 
 
 def _day(value: str | None) -> str:
@@ -136,6 +141,10 @@ def build_report(service, day: str, reconciled: list[dict]) -> dict:
         elif et == "automation_burst_detected":
             alerts.append({"event_id": ev["event_id"], "key": ev.get("key"), "count": ev.get("count"),
                            "budget": ev.get("budget"), "window": ev.get("window")})
+    # Fires recorded before the window end, so a rerun for the same date produces the same bytes.
+    fires = sum(1 for f in idx.fire.values() if f.get("time") and parse_utc(f["time"]) < end)
+    scale = ({"code": "fire_scale_warning", "fires": fires, "threshold": FIRE_SCALE_WARNING,
+              "message": SCALE_WARNING_TEXT} if fires > FIRE_SCALE_WARNING else None)
     delegations = [d for d in per.values() if d["state"] != "ended" or d["items"] or d["counts"]["fallbacks"]]
     awaiting, expiring, suspended = [], [], []
     for did, rec in sorted(m.delegations.items()):
@@ -159,7 +168,7 @@ def build_report(service, day: str, reconciled: list[dict]) -> dict:
             "generated_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "events_head": service.store.events.head(),
             "delegations": delegations, "awaiting_second": awaiting, "expiring_within_7_days": expiring,
             "suspended": suspended, "reconciled": reconciled, "reversals": reversals, "alerts": alerts,
-            "totals": totals}
+            "totals": totals, "warnings": {"scale": scale}}
 
 
 # ---------------------------------------------------------------------------- the daily job (§11.2)
@@ -202,7 +211,10 @@ def check_automation(service, day: str | None = None) -> dict:
             service.emit("automation_summary_produced", None, None, related=[], date=day,
                          summary_ref=f"keel://derived/automation/summary-{day}", summary_sha256=sha,
                          totals=report["totals"], audience=sorted(m.governance_layer),
-                         alerts_count=len(report["alerts"]))
+                         alerts_count=len(report["alerts"]), scale_warning=report["warnings"]["scale"])
+            if report["warnings"]["scale"]:
+                service.incident("automation_scale", None, None, date=day, **{
+                    k: report["warnings"]["scale"][k] for k in ("code", "fires", "threshold", "message")})
             runs[day] = sha
             st.secret_save("automation-runs.json", runs)
             st.finish_transaction()
@@ -240,7 +252,7 @@ def automation_feed(service, p, after: str | None, limit: int, rid: str) -> dict
             if ev["event_type"] not in FEED_TYPES:
                 continue
             keys = ("event_id", "event_type", "recorded_time", "date", "summary_ref", "summary_sha256", "totals",
-                    "audience", "alerts_count", "alert_id", "key", "window", "count", "budget", "record_ref", "agent")
+                    "audience", "alerts_count", "scale_warning", "alert_id", "key", "window", "count", "budget", "record_ref", "agent")
             out.append({k: ev[k] for k in keys if k in ev})
             if len(out) >= limit:
                 break

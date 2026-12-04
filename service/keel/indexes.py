@@ -204,7 +204,11 @@ class Indexes:
                               "canonical_ref": ev.get("canonical_ref"), "time": ev.get("recorded_time"),
                               "event_id": eid}
             if ev.get("outcome") == "accepted":
-                self._window_add(_epoch(ev.get("recorded_time")), ev.get("record_ref"), ev.get("agent"))
+                epoch = _epoch(ev.get("recorded_time"))
+                # Replay/rebuild: fires already outside the budget window never enter it, so the first budget
+                # check after a restart visits none of them (scale follow-up to F3).
+                if epoch is not None and epoch >= datetime.now(timezone.utc).timestamp() - EFFECT_WINDOW_SECONDS:
+                    self._window_add(epoch, ev.get("record_ref"), ev.get("agent"))
             self.dirty.add(FILE_OF["fire"])
         elif et == "delegation_fallback":
             self.dirty.add(FILE_OF["fallback"])
