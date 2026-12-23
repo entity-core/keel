@@ -467,7 +467,7 @@ All 37 setup-audit regression cases passed, along with the 134 existing cases. R
 ## Phase A: scoped delegations
 
 Design v3.1, 2026-12-04 ("Keel part 2, Phase A: scoped delegations"). Phase A lets a founder authorize a
-named organization agent, or the founder's own Prifina agent, to `accept` or `defer` submissions within
+named organization agent, or the founder's own agent, to `accept` or `defer` submissions within
 explicit collections, item kinds and a maximum sensitivity, until an end date (RA §4.5). It is triggered by
 owner decision. Standing rules are Phase B and are not built. Items 9, 11, 17, 20, 26, 28, 29, 32a, 33, 38
 and 43a above carry the Phase A additions. The table lists every Phase A choice that has no master source,
