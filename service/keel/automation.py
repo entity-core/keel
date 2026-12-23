@@ -2,7 +2,7 @@
 """D9: the daily `keel check automation` job, its content-free summary report and the consumer feed (design §11).
 
 The Keel produces only the report and its event, and burst alerts. Delivery (email to the founders, the
-Operations agent's tab, the Prifina Ops update feed) is an external consumer of the contract below.
+Operations agent's tab, an operations update feed) is an external consumer of the contract below.
 """
 from __future__ import annotations
 
